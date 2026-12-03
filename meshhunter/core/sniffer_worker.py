@@ -20,7 +20,10 @@ reads block); all of them feed one queue that a single thread decodes and
 records from, so the node tables and CSVs are only ever touched by that
 thread. With several radios, a radio that fails or is unplugged is retried
 every RADIO_RETRY_S while the others carry on; with one radio a failure
-ends the connection, as before.
+ends the connection, as before. While running, radios can be added to or
+removed from the set (add_radio / remove_radio, e.g. when one is plugged
+in or unplugged); the profiles are shared out again between the radios
+left.
 
 Reports go out through ui_queue exactly like MeshCoreWorker's. Settings
 changes are pushed live: apply_config() re-shares the profiles and the
@@ -123,6 +126,7 @@ class _RadioLink:
         self.label = radio_label(port)
         self.assigned = []  # [(global_id, Profile)]
         self.reconfigure = threading.Event()
+        self.halt = threading.Event()  # this radio alone was removed
         self.ser = None
         # Shown in the UI's radio status chips (see SnifferWorker._radios_changed).
         self.state = "connecting"  # connecting | listening | idle | retrying | failed | stopped
@@ -136,19 +140,32 @@ class _RadioLink:
     def _post(self, msg):
         self.worker.events.put((self, msg))
 
+    def stopping(self):
+        return self.worker.stop_event.is_set() or self.halt.is_set()
+
+    def _pause(self, seconds):
+        """Wait between retries; True if told to stop meanwhile."""
+        deadline = time.monotonic() + seconds
+        while not self.stopping():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self.halt.wait(min(left, 0.25))
+        return True
+
     def _run(self):
         w = self.worker
-        while not w.stop_event.is_set():
+        while not self.stopping():
             try:
                 self._session()
             except _RadioFailed as exc:
                 self._post({"ev": "_failed", "msg": str(exc)})
             except (serial.SerialException, OSError) as exc:
-                if not w.stop_event.is_set():
+                if not self.stopping():
                     self._post({"ev": "_failed", "msg": f"connection lost: {exc}", "lost": True})
             finally:
                 self._close()
-            if not w.multi or w.stop_event.wait(RADIO_RETRY_S):
+            if not w.multi or self._pause(RADIO_RETRY_S):
                 break
         self._post({"ev": "_exit"})
 
@@ -192,7 +209,7 @@ class _RadioLink:
         self._post({"ev": "_hello", "fw": hello.get("fw"), "ver": hello.get("ver")})
         self._configure()
         self._post({"ev": "_connected"})
-        while not self.worker.stop_event.is_set():
+        while not self.stopping():
             if self.reconfigure.is_set():
                 self.reconfigure.clear()
                 self._configure()
@@ -209,7 +226,7 @@ class _RadioLink:
     def _wait_for_hello(self):
         deadline = time.monotonic() + HELLO_TIMEOUT_S
         next_ping = 0.0
-        while time.monotonic() < deadline and not self.worker.stop_event.is_set():
+        while time.monotonic() < deadline and not self.stopping():
             now = time.monotonic()
             if now >= next_ping:
                 self._send("HELLO")
@@ -300,9 +317,20 @@ class SnifferWorker:
     def apply_config(self, config):
         self._apply_settings(config)
         self.config = config
-        self._assign()
-        for link in self.links:
-            link.reconfigure.set()
+        self._reshare()
+
+    def add_radio(self, port):
+        """Start using one more radio alongside the running ones (e.g. one
+        just plugged in); the profiles are shared out again."""
+        self.events.put((None, {"ev": "_add", "port": port}))
+
+    def remove_radio(self, port):
+        """Stop using one radio (e.g. it was unplugged) and share its
+        profiles out between the rest. Removing the last one disconnects."""
+        self.events.put((None, {"ev": "_remove", "port": port}))
+
+    def has_radio(self, port):
+        return any(link.port == port for link in list(self.links))
 
     def clear_all_contacts(self):
         self.ui_queue.put(("log", "-- Not available: the sniffer has no contact table --"))
@@ -334,9 +362,10 @@ class SnifferWorker:
         """Share the profiles out between the radios, giving every profile a
         global id (its waterfall column), grouped by radio."""
         with self._assign_lock:
-            shares = assign_profiles(self.config, len(self.links), [link.label for link in self.links])
+            links = list(self.links)
+            shares = assign_profiles(self.config, len(links), [link.label for link in links])
             profiles = []
-            for link, share in zip(self.links, shares):
+            for link, share in zip(links, shares):
                 link.assigned = [(len(profiles) + i, p) for i, p in enumerate(share)]
                 profiles += [(p, link) for p in share]
             self.profiles = profiles
@@ -373,10 +402,20 @@ class SnifferWorker:
                     self._save_meshtastic()
                     continue
                 ev = msg.get("ev")
+                if ev == "_add":
+                    alive += self._add_link(msg["port"])
+                    continue
+                if ev == "_remove":
+                    self._remove_link(msg["port"])
+                    continue
                 if ev == "_exit":
                     alive -= 1
-                    self._set_radio(link, "stopped" if self.stop_event.is_set() else link.state)
-                elif ev == "_failed":
+                    if link in self.links:
+                        self._set_radio(link, "stopped" if self.stop_event.is_set() else link.state)
+                    continue
+                if link not in self.links:
+                    continue  # a removed radio's last few lines
+                if ev == "_failed":
                     self._set_radio(link, "retrying" if self.multi else "failed", msg["msg"])
                     if self.multi:
                         # Say it once; a radio that stays unplugged would
@@ -433,6 +472,50 @@ class SnifferWorker:
         else:
             self.ui_queue.put(("status", "Disconnected"))
 
+    def _add_link(self, port):
+        """Runs on the worker thread. 1 if a radio was started, else 0."""
+        if self.stop_event.is_set() or self.has_radio(port):
+            return 0
+        link = _RadioLink(self, port)
+        with self._assign_lock:
+            self.links.append(link)
+            self.ports.append(port)
+            self.port = ", ".join(self.ports)
+            # One radio becoming several: from here on a failing radio is
+            # retried instead of ending the connection, and radios are named.
+            self.multi = len(self.links) > 1
+        self._log(f"-- Adding radio {link.label} --")
+        link.thread.start()
+        self._reshare()
+        return 1
+
+    def _remove_link(self, port):
+        """Runs on the worker thread. The radio's thread winds down on its
+        own and its last "_exit" still counts down `alive` in _run."""
+        link = next((lnk for lnk in self.links if lnk.port == port), None)
+        if link is None:
+            return
+        link.halt.set()
+        with self._assign_lock:
+            self.links.remove(link)
+            self.ports.remove(port)
+            self.port = ", ".join(self.ports)
+        self._last_fail.pop(link.label, None)
+        self._rs_cur.pop(link.label, None)
+        left = len(self.links)
+        self._log(f"-- Removed radio {link.label}" + (f"; {left} radio(s) left --" if left else " --"))
+        if left:
+            self._reshare()
+        else:
+            self._radios_changed()
+
+    def _reshare(self):
+        """Profiles shared out again after the set of radios changed; every
+        radio re-sends its list without reconnecting."""
+        self._assign()
+        for link in list(self.links):
+            link.reconfigure.set()
+
     def _set_radio(self, link, state, detail=""):
         link.state, link.detail = state, detail
         if state not in ("listening", "idle"):
@@ -444,7 +527,7 @@ class SnifferWorker:
         """Per-radio status for the UI: which radios exist, whether each is
         listening, and to what."""
         radios = []
-        for link in self.links:
+        for link in list(self.links):
             radios.append({
                 "label": link.label,
                 "kind": link.kind,

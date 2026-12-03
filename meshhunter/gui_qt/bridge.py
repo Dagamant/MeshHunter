@@ -29,6 +29,8 @@ class Bridge(QObject):
     # emit just dropped). `object` passes the Python value through as-is.
     nodes = Signal(object)
     ble_devices = Signal(object)
+    # {"added": [...], "removed": [...]} from core.devices.DeviceWatcher
+    devices_changed = Signal(object)
     log = Signal(str)
     # LoRa sniffer waterfall feed (see core/sniffer_worker.py):
     # sniffer_profiles: [{"name", "freq", "bw", "sf"}] whenever (re)configured

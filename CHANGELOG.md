@@ -6,6 +6,20 @@ CardputerZero port and the Python package share one version number.
 
 ## [Unreleased]
 
+### Added
+- Radios plugged in or unplugged while MeshHunter runs are picked up without
+  pressing refresh. Unplugging one removes it from the device list: a radio in
+  a running multi-radio sniffer set is dropped and its profiles shared out
+  between the rest; any other connected device is disconnected cleanly. A
+  newly plugged-in device asks what to do with it: add it to the running
+  sniffers, connect to it (or switch to it), use it as the GPS receiver, or
+  ignore it. In the TUI/headless mode a new sniffer joins a running "All LoRa
+  sniffers" set by itself, and an unplugged device reconnects when it's back.
+
+### Fixed
+- An unplugged GPS receiver no longer leaves its reader spinning on failed
+  reads; it reconnects when plugged back in.
+
 ## [0.1.0] - 2026-11-26
 
 First tagged release. Everything below is what MeshHunter could do at this point.

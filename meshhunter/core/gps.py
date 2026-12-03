@@ -2,11 +2,15 @@
 the MeshCore connection itself."""
 
 import threading
+import time
 
 import pynmea2
 import serial
 
 from .constants import GPS_BAUD
+
+# Consecutive failed reads (~50 ms apart) before the port counts as gone.
+GPS_MAX_READ_ERRORS = 20
 
 
 class GPSState:
@@ -66,13 +70,22 @@ class GPSWorker(threading.Thread):
             self.ui_queue.put(("log", f"-- GPS connected on {self.port} --"))
             had_fix = False
             buf = b""
+            errors = 0
             while not self._stop_requested.is_set():
                 try:
                     chunk = ser.read(ser.in_waiting or 1)
-                except serial.SerialException:
+                    errors = 0
+                except (serial.SerialException, OSError):
                     # Occasional "readiness to read but no data" hiccup
                     # that isn't a real disconnect -- retry rather than
-                    # tearing down and reconnecting over a blip.
+                    # tearing down and reconnecting over a blip. An
+                    # unplugged receiver fails every read, though, which
+                    # would spin here forever: past a short run of
+                    # failures, give up and let run() retry the port.
+                    errors += 1
+                    if errors >= GPS_MAX_READ_ERRORS:
+                        raise
+                    time.sleep(0.05)
                     continue
                 if not chunk:
                     continue

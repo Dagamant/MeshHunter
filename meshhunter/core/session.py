@@ -5,7 +5,7 @@ plaintext session log."""
 from datetime import datetime
 from pathlib import Path
 
-from .devices import is_sniffer_port, list_sniffer_devices, parse_device_selection
+from .devices import is_sniffer_port, list_sniffer_devices, parse_device_selection, same_device
 from .paths import SESSION_LOG_DIR
 from .sniffer_worker import SnifferWorker
 from .worker import MeshCoreWorker
@@ -46,6 +46,17 @@ def make_worker(selection, config, ui_queue, gps_state):
         gps_state=gps_state,
         meshcore_channels=config.get("meshcore_channels"),
     )
+
+
+def worker_uses_device(worker, entry):
+    """True if a running worker is talking to the device `entry` (a
+    device-list entry such as "/dev/ttyACM0" or "USB LoRa: <serial>")."""
+    if worker is None:
+        return False
+    if getattr(worker, "is_sniffer", False):
+        return any(same_device(port, entry) for port in list(worker.ports))
+    port = getattr(worker, "port", None)
+    return getattr(worker, "connection_kind", "serial") == "serial" and bool(port) and same_device(port, entry)
 
 
 def session_log_name(selection):

@@ -11,7 +11,7 @@ pytest.importorskip("qasync")
 SCRIPT = Path(__file__).with_name("gui_smoke.py")
 
 
-@pytest.mark.parametrize("kind", ["desktop", "pocket", "hat"])
+@pytest.mark.parametrize("kind", ["desktop", "pocket", "hat", "hotplug"])
 def test_window_starts_and_closes(kind, tmp_path):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", HOME=str(tmp_path),
                XDG_DATA_HOME=str(tmp_path / "data"), XDG_CONFIG_HOME=str(tmp_path / "config"),

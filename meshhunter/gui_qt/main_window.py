@@ -42,12 +42,20 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.config import load_config, load_raw_config, save_config
-from ..core.constants import SERIAL_BAUD
+from ..core.constants import SERIAL_BAUD, SNIFFER_GROUP_ENTRY
 from ..core.devices import (
+    HOTPLUG_ADD_TO_SNIFFERS,
+    HOTPLUG_CONNECT,
+    HOTPLUG_GPS,
+    HOTPLUG_SWITCH,
+    DeviceWatcher,
     format_ble_entry,
+    hotplug_choices,
+    is_sniffer_entry,
     list_devices,
     list_serial_ports,
     parse_device_selection,
+    same_device,
     scan_ble_devices_sync,
 )
 from ..core.gps import GPSState, GPSWorker
@@ -56,7 +64,7 @@ from ..core.logging_bridge import attach_library_logging
 from ..core.lora_worker import LoRaWorker, radio_settings_from_config
 from ..core.paths import LORA_PACKETS_CSV_PATH
 from ..core.rtlsdr import WaterfallWorker
-from ..core.session import SessionLog, device_label, make_worker, session_log_name
+from ..core.session import SessionLog, device_label, make_worker, session_log_name, worker_uses_device
 from ..core.sniffer_profiles import all_profiles
 from ..core.uploads import flush_pending_ingest, flush_pending_wdgwars, pending_counts
 from ..core.worker import MeshCoreWorker
@@ -119,6 +127,9 @@ class MainWindow(QMainWindow):
         self.session_log = SessionLog()
         self._ble_entries = []
         self._settings_dialog = None
+        # Devices plugged in / unplugged while running (see _on_devices_changed).
+        self.device_watcher = DeviceWatcher(self.bridge)
+        self._hotplug_prompts = {}  # device entry -> its open "what to do" box
 
         # GPS is independent of the MeshCore connection -- separate
         # hardware, own lifecycle -- so gps_state exists unconditionally
@@ -152,6 +163,7 @@ class MainWindow(QMainWindow):
         self._gps_display_timer.start(1000)
 
         QTimer.singleShot(500, self._scan_for_ble)
+        self.device_watcher.start()
         self._start_gps_worker()
         self._update_gps_display()
 
@@ -400,6 +412,7 @@ class MainWindow(QMainWindow):
         self.bridge.error.connect(self._on_error)
         self.bridge.nodes.connect(self.node_panel.update_counts)
         self.bridge.ble_devices.connect(self._on_ble_devices)
+        self.bridge.devices_changed.connect(self._on_devices_changed)
         self.bridge.log.connect(self._log_line)
         self.bridge.sniffer_profiles.connect(self._on_sniffer_profiles)
         self.bridge.sniffer_rssi.connect(self.waterfall_panel.add_rssi)
@@ -731,12 +744,17 @@ class MainWindow(QMainWindow):
                 self._log_line(f"-- {device_label(selection)} is a MeshHunter LoRa sniffer --")
             self.worker.start()
         else:
-            self.worker.stop()
-            self.connection_panel.set_connect_text("Connect")
-            self._set_connected_controls_state(False)
-            self._update_brand_status(False)
-            self.live_pill.set_connected(False)
-            self.worker = None
+            self._disconnect()
+
+    def _disconnect(self):
+        if self.worker is None:
+            return
+        self.worker.stop()
+        self.connection_panel.set_connect_text("Connect")
+        self._set_connected_controls_state(False)
+        self._update_brand_status(False)
+        self.live_pill.set_connected(False)
+        self.worker = None
 
     def _clear_device_contacts(self):
         if self.worker is None:
@@ -767,6 +785,106 @@ class MainWindow(QMainWindow):
             return
         self._log_line(f"-- Importing contacts from {Path(path).name}... --")
         threading.Thread(target=import_contacts_json, args=(path, self.bridge), daemon=True).start()
+
+    # ---- hotplug --------------------------------------------------------------
+
+    def _on_devices_changed(self, payload):
+        """Radios/serial devices plugged in or unplugged while running (from
+        core.devices.DeviceWatcher): unplugged ones leave the device list
+        and whatever was using them; a new one asks what to do with it."""
+        for entry in payload["removed"]:
+            self._on_device_removed(entry)
+        self._update_device_list(payload["removed"])
+        for entry in payload["added"]:
+            self._on_device_added(entry)
+
+    def _update_device_list(self, removed):
+        devices = list_devices() + self._ble_entries
+        current = self.connection_panel.device_selection()
+        self.connection_panel.set_devices(devices)
+        group = next((d for d in devices if d.startswith(SNIFFER_GROUP_ENTRY)), "")
+        if current.startswith(SNIFFER_GROUP_ENTRY):
+            # "All LoRa sniffers (N radios)": N changed, or under two left.
+            if group:
+                self.connection_panel.set_device_selection(group)
+            else:
+                sniffers = [d for d in devices if is_sniffer_entry(d)]
+                self.connection_panel.set_device_selection(sniffers[0] if sniffers else "")
+        elif any(same_device(current, entry) for entry in removed):
+            self.connection_panel.set_device_selection("")
+
+    def _on_device_removed(self, entry):
+        self._close_hotplug_prompt(entry)
+        label = device_label(entry)
+        worker = self.worker
+        if worker_uses_device(worker, entry):
+            if getattr(worker, "is_sniffer", False) and len(worker.ports) > 1:
+                self._log_line(f"-- {label} unplugged --")
+                worker.remove_radio(entry)  # the others carry on
+            else:
+                self._log_line(f"-- {label} unplugged; disconnecting --")
+                self._disconnect()
+        else:
+            self._log_line(f"-- {label} unplugged --")
+        gps_port = self.config_data.get("gps_port", "").strip()
+        if self.gps_worker is not None and gps_port and same_device(gps_port, entry):
+            self._log_line("-- GPS receiver unplugged; it reconnects when plugged back in --")
+
+    def _on_device_added(self, entry):
+        label = device_label(entry)
+        gps_port = self.config_data.get("gps_port", "").strip()
+        if gps_port and same_device(gps_port, entry):
+            self._log_line(f"-- GPS receiver {label} plugged in --")  # GPSWorker picks it up itself
+            return
+        if worker_uses_device(self.worker, entry) or entry in self._hotplug_prompts:
+            return
+        sniffer = is_sniffer_entry(entry)
+        self._log_line(f"-- New {'LoRa sniffer radio' if sniffer else 'device'} plugged in: {label} --")
+        if self.HAS_HAT_UI and self.config_data.get("mode") == "hat":
+            return  # LoRa HAT mode doesn't use plugged-in radios
+        connected = self.worker is not None
+        choices = hotplug_choices(sniffer, connected, getattr(self.worker, "is_sniffer", False))
+        kind = "LoRa sniffer radio" if sniffer else "serial device (a MeshCore companion, or a GPS receiver)"
+        text = f"A {kind} was plugged in:\n\n{label}\n\nWhat do you want to do with it?"
+        if connected:
+            text += f"\n\nCurrently connected to {device_label(self.config_data.get('serial_device', ''))}."
+        self._hotplug_prompts[entry] = dialogs.hotplug_prompt(
+            self, "New device", text, choices, lambda action: self._on_hotplug_choice(entry, action))
+
+    def _close_hotplug_prompt(self, entry):
+        box = self._hotplug_prompts.pop(entry, None)
+        if box is not None:
+            box.done(0)  # its callback sees the prompt is no longer current
+
+    def _on_hotplug_choice(self, entry, action):
+        if entry not in self._hotplug_prompts:
+            return  # closed because the device went away again
+        del self._hotplug_prompts[entry]
+        if entry not in self.device_watcher.devices:
+            self._log_line(f"-- {device_label(entry)} is no longer plugged in --")
+            return
+        if action == HOTPLUG_ADD_TO_SNIFFERS and getattr(self.worker, "is_sniffer", False):
+            self.worker.add_radio(entry)
+        elif action in (HOTPLUG_CONNECT, HOTPLUG_SWITCH):
+            self.connection_panel.set_device_selection(entry)
+            old = self.worker
+            self._disconnect()
+            self._connect_when_released(old, entry)
+        elif action == HOTPLUG_GPS:
+            self.gps_configured = True
+            self._log_line(f"-- Using {device_label(entry)} as the GPS receiver --")
+            self._apply_settings({**self.config_data, "gps_port": entry, "gps_enabled": True})
+            self._update_gps_display()
+
+    def _connect_when_released(self, old, entry, tries=50):
+        """Connect to `entry` once the previous worker has finished, so its
+        late "Disconnected" can't land on the new connection."""
+        if old is not None and old.is_alive() and tries > 0:
+            QTimer.singleShot(100, lambda: self._connect_when_released(old, entry, tries - 1))
+            return
+        if self.worker is None:
+            self.connection_panel.set_device_selection(entry)
+            self._toggle_connection()
 
     # ---- LoRa HAT -----------------------------------------------------------
 
@@ -904,6 +1022,9 @@ class MainWindow(QMainWindow):
     # ---- lifecycle ------------------------------------------------------
 
     def closeEvent(self, event):
+        self.device_watcher.stop()
+        for entry in list(self._hotplug_prompts):
+            self._close_hotplug_prompt(entry)
         self.waterfall_panel.shutdown()
         self._stop_hat()
         if self.worker is not None:

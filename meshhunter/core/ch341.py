@@ -58,15 +58,31 @@ def find_devices():
     while another process is using one -- but it needs read access to the
     USB device node, which is where a missing udev rule shows up."""
     out = []
+    seen = set()
     for dev in usb.core.find(find_all=True, idVendor=VID, idProduct=PID) or []:
+        key = (dev.bus, dev.address)
+        seen.add(key)
         serial = _sysfs_serial(dev)
+        if serial is None:
+            serial = _serial_cache.get(key)
         if serial is None:
             try:
                 serial = usb.util.get_string(dev, dev.iSerialNumber) or ""
             except (usb.core.USBError, ValueError, NotImplementedError):
                 serial = ""  # no permission (udev rule missing) or busy
+            if serial:
+                _serial_cache[key] = serial
         out.append((serial, dev))
+    for key in set(_serial_cache) - seen:  # unplugged: a replug gets a new address
+        del _serial_cache[key]
     return out
+
+
+# (bus, address) -> serial read over USB, where there's no sysfs to read it
+# from (macOS, Windows): the device list is polled for hotplug, and asking
+# a stick that's streaming for its serial every poll would knock it offline
+# (see _sysfs_serial).
+_serial_cache = {}
 
 
 def _sysfs_serial(dev):

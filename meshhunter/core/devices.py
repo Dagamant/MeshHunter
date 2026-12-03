@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 
 import serial.tools.list_ports
 from bleak import BleakScanner
@@ -38,6 +39,113 @@ def list_devices():
     if count >= 2:
         devices.insert(0, f"{SNIFFER_GROUP_ENTRY} ({count} radios)")
     return devices
+
+
+def hardware_snapshot():
+    """Every pluggable radio/serial device present right now, as the same
+    entries list_devices() shows (no "All LoRa sniffers", no BLE). What the
+    hotplug watcher compares between polls."""
+    return list_serial_ports() + list_usb_radios()
+
+
+def diff_devices(before, after):
+    """(added, removed) between two hardware_snapshot() lists, each in the
+    order the devices are listed."""
+    old, new = set(before), set(after)
+    return [d for d in after if d not in old], [d for d in before if d not in new]
+
+
+def same_device(a, b):
+    """True if two device entries name the same device -- a serial port
+    typed as a /dev/serial/by-id/... symlink matches its /dev/ttyX."""
+    if a == b:
+        return True
+    if parse_device_selection(a)[0] != "serial" or parse_device_selection(b)[0] != "serial":
+        return False
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def is_sniffer_entry(entry):
+    """True for a radio that runs as a LoRa sniffer: a CH341 USB stick, or
+    a serial port enumerating as MeshHunter sniffer firmware."""
+    kind, target = parse_device_selection(entry)
+    return kind == "usb_radio" or (kind == "serial" and is_sniffer_port(target))
+
+
+# What to offer when a device is plugged in while the app runs -- (action,
+# button label) pairs, in button order. See hotplug_choices().
+HOTPLUG_ADD_TO_SNIFFERS = "add_to_sniffers"
+HOTPLUG_CONNECT = "connect"
+HOTPLUG_SWITCH = "switch"
+HOTPLUG_GPS = "gps"
+HOTPLUG_IGNORE = "ignore"
+
+
+def hotplug_choices(sniffer, connected, connected_is_sniffer):
+    """The options for a newly plugged-in device.
+
+    sniffer: the new device is a LoRa sniffer radio (see is_sniffer_entry);
+    otherwise it's a plain serial port -- a MeshCore companion, or a GPS.
+    connected / connected_is_sniffer: what the app is connected to now.
+    """
+    choices = []
+    if sniffer and connected and connected_is_sniffer:
+        choices.append((HOTPLUG_ADD_TO_SNIFFERS, "Add to running sniffers"))
+    if connected:
+        choices.append((HOTPLUG_SWITCH, "Disconnect and use this"))
+    else:
+        choices.append((HOTPLUG_CONNECT, "Connect as LoRa sniffer" if sniffer else "Connect as companion"))
+    if not sniffer:
+        choices.append((HOTPLUG_GPS, "Use as GPS receiver"))
+    choices.append((HOTPLUG_IGNORE, "Ignore"))
+    return choices
+
+
+class DeviceWatcher:
+    """Polls for radios/serial devices being plugged in or unplugged while
+    the app runs, and reports each change through ui_queue as
+    ("devices_changed", {"added": [...], "removed": [...]}).
+
+    Polling rather than OS hotplug notifications: pyserial and pyusb have
+    no portable notification API, and listing is cheap (sysfs on Linux, no
+    USB traffic for already-seen CH341 sticks -- see ch341.find_devices)."""
+
+    def __init__(self, ui_queue, interval=2.0, snapshot=hardware_snapshot):
+        self.ui_queue = ui_queue
+        self.interval = interval
+        self._snapshot = snapshot
+        self._stop = threading.Event()
+        self._thread = None
+        self.devices = []
+
+    def start(self):
+        self.devices = self._safe_snapshot() or []
+        self._thread = threading.Thread(target=self._run, name="device-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def poll(self):
+        """One check; returns (added, removed). The thread calls this."""
+        current = self._safe_snapshot()
+        if current is None:
+            return [], []
+        added, removed = diff_devices(self.devices, current)
+        self.devices = current
+        if added or removed:
+            self.ui_queue.put(("devices_changed", {"added": added, "removed": removed}))
+        return added, removed
+
+    def _safe_snapshot(self):
+        try:
+            return self._snapshot()
+        except Exception:  # a USB/serial enumeration hiccup: try again next poll
+            return None
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            self.poll()
 
 
 def is_sniffer_port(port):
