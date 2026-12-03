@@ -14,6 +14,12 @@ touching state.
 Unlike the GUI, a dropped or failed connection is retried every
 RECONNECT_S seconds until the user disconnects, since a headless box has
 nobody to press Connect again (e.g. the radio isn't plugged in yet at boot).
+
+Radios plugged in or unplugged while running (core.devices.DeviceWatcher):
+an unplugged one leaves a multi-radio sniffer set, or ends a single-device
+connection (which then waits to reconnect); a sniffer radio plugged in
+while "All LoRa sniffers" runs joins it, and anything else is logged so it
+can be picked with `d`. There's no one to ask, unlike the GUI's prompt.
 """
 
 import asyncio
@@ -22,13 +28,13 @@ from collections import deque
 from pathlib import Path
 
 from ..core.config import load_config, save_config
-from ..core.constants import MESHTASTIC_COUNT_KEY, NODE_DISPLAY_TYPES, TERMINAL_MAX_LINES
-from ..core.devices import format_ble_entry, list_devices, scan_ble_devices_sync
+from ..core.constants import MESHTASTIC_COUNT_KEY, NODE_DISPLAY_TYPES, SNIFFER_GROUP_ENTRY, TERMINAL_MAX_LINES
+from ..core.devices import DeviceWatcher, format_ble_entry, is_sniffer_entry, list_devices, scan_ble_devices_sync
 from ..core.gps import GPSState, GPSWorker
 from ..core.json_import import import_contacts_json
 from ..core.logging_bridge import attach_library_logging
 from ..core.messages import MessageLog
-from ..core.session import SessionLog, device_label, make_worker, session_log_name
+from ..core.session import SessionLog, device_label, make_worker, session_log_name, worker_uses_device
 from ..core.uploads import flush_pending_ingest, flush_pending_wdgwars
 from ..core.waterfall_model import WaterfallModel
 
@@ -76,6 +82,7 @@ class Controller:
         self.gps_state = GPSState()
         self.gps_worker = None
         self.session_log = SessionLog()
+        self.device_watcher = DeviceWatcher(self.bridge)
 
         self.log = deque(maxlen=TERMINAL_MAX_LINES)
         self.messages = MessageLog()
@@ -100,6 +107,7 @@ class Controller:
     def start(self, autoconnect=False):
         self.bridge.loop = asyncio.get_running_loop()
         attach_library_logging(self.bridge)
+        self.device_watcher.start()
         self.start_gps()
         if autoconnect:
             self.connect()
@@ -107,6 +115,7 @@ class Controller:
     async def shutdown(self):
         self._want_connected = False
         self._cancel_retry()
+        self.device_watcher.stop()
         worker = self.worker
         if worker is not None:
             worker.stop()
@@ -162,6 +171,33 @@ class Controller:
         self.status = "error"
         self.worker = None
         self._schedule_reconnect()
+
+    def _on_devices_changed(self, payload):
+        for entry in payload["removed"]:
+            label = device_label(entry)
+            worker = self.worker
+            if not worker_uses_device(worker, entry):
+                self.log_line(f"-- {label} unplugged --")
+            elif self.is_sniffer and len(worker.ports) > 1:
+                self.log_line(f"-- {label} unplugged --")
+                worker.remove_radio(entry)  # the others carry on
+            else:
+                self.log_line(f"-- {label} unplugged; disconnecting --")
+                worker.stop()
+                self.worker = None
+                self._conn += 1  # its late "Disconnected"/error is stale
+                self.connected = False
+                self.status = "not connected"
+                self._schedule_reconnect()  # comes back if it's plugged in again
+        for entry in payload["added"]:
+            if worker_uses_device(self.worker, entry):
+                continue
+            label = device_label(entry)
+            if self.is_sniffer and is_sniffer_entry(entry) and self.device.startswith(SNIFFER_GROUP_ENTRY):
+                self.log_line(f"-- {label} plugged in; adding it to the running sniffers --")
+                self.worker.add_radio(entry)
+            else:
+                self.log_line(f"-- New device plugged in: {label} --")
 
     def _on_nodes(self, payload):
         self.counts.update(payload)
