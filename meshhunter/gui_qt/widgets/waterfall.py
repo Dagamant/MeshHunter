@@ -756,9 +756,10 @@ class WaterfallPanel(QWidget):
         row, is_new = self._signal_log.add(burst)
         self.sensor_table.add(row)
         if is_new:
+            guess = row.get("likely")
             self.log.emit(f"-- RF signal (not decoded): {burst['freq_mhz']:.3f} MHz · "
                           f"{burst['bandwidth_khz']:.0f} kHz wide · {burst['power_db']:.0f} dB · "
-                          f"SNR {burst['snr_db']:.0f} dB --")
+                          f"SNR {burst['snr_db']:.0f} dB" + (f" · {guess}" if guess else "") + " --")
         self._show_source()
 
     def _on_rf_error(self, payload):

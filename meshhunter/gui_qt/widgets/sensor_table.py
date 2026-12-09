@@ -133,12 +133,25 @@ class SensorModel(QAbstractTableModel):
                 raw = row.get("last_json", "")
             where = f"\nbest signal at {row['lat']}, {row['lon']}" if row.get("lat") else ""
             if row.get("category") == "Signal":
-                return (f"Something transmitted at {row.get('freq_mhz')} MHz that rtl_433 didn't decode "
-                        f"(LoRa / Meshtastic, a frequency-hopping meter, or an unsupported device)."
-                        f"\nfirst heard {row.get('first_seen')} UTC{where}\n\nlast burst:\n{raw}")
+                return self._signal_tip(row, where, raw)
             return (f"{row.get('model')}  id {row.get('id')}\nfirst heard {row.get('first_seen')} UTC"
                     f"{where}\n\n{raw}")
         return None
+
+    @staticmethod
+    def _signal_tip(row, where, raw):
+        guesses = row.get("guesses") or []
+        if guesses:
+            lines = [f"Something rtl_433 didn't decode at {row.get('freq_mhz')} MHz. Best guesses, from its "
+                     f"frequency, width, burst length, repeat rate and spectrum shape:"]
+            for g in guesses:
+                why = "; ".join(g.reasons)
+                lines.append(f"  • {g.name} — {g.confidence} ({g.score:.0%})" + (f"\n      {why}" if why else ""))
+            lines.append("These are guesses from the signal's outside, not decodes.")
+        else:
+            lines = [f"Something rtl_433 didn't decode at {row.get('freq_mhz')} MHz, and it doesn't match "
+                     f"any known 900 MHz signature."]
+        return "\n".join(lines) + f"\nfirst heard {row.get('first_seen')} UTC{where}\n\nlast burst:\n{raw}"
 
     @staticmethod
     def _text(row, col):
