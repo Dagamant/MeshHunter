@@ -49,7 +49,10 @@ import threading
 import time
 from datetime import datetime, timezone
 
-import numpy as np
+try:  # GUI-only dependency; only BurstDetector needs it
+    import numpy as np
+except ImportError:  # pragma: no cover - terminal-only installs
+    np = None
 
 from .paths import RF_SENSORS_CSV_PATH, RF_SENSORS_RAW_PATH, RF_SIGNALS_CSV_PATH
 
