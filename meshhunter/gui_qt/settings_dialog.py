@@ -66,7 +66,7 @@ class _NavItem(QWidget):
 
 class SettingsDialog(QDialog):
     def __init__(self, config_data, ports, gps_configured, ingest_configured, parent=None, *,
-                 channel_counts=None, unknown_hashes=0, find_channels=None, sent=None):
+                 channel_counts=None, sent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.resize(880, 660)
@@ -89,7 +89,7 @@ class SettingsDialog(QDialog):
         self.gps_panel.set_port(config_data.get("gps_port", ""))
         self.uploads_panel = UploadsPanel(ingest_configured, sent)
         self.uploads_panel.set_values(config_data)
-        self.channels_panel = ChannelsPanel(config_data, channel_counts, unknown_hashes, find_channels)
+        self.channels_panel = ChannelsPanel(config_data, channel_counts)
         self.sniffer_panel = SnifferPanel(config_data)
         self.pages = ([self.gps_panel] if gps_configured else []) + [
             self.uploads_panel, self.channels_panel, self.sniffer_panel]

@@ -114,7 +114,7 @@ def test_hashtag_group_text_decrypts_only_when_subscribed():
 
     without = decode_meshcore(raw, subscribed_channels({"meshcore_channels": []}))
     assert "chan_name" not in without
-    assert without["grp_cipher"] == raw[2:].hex()  # kept for channel_crack
+    assert without["grp_cipher"] == raw[2:].hex()
 
     with_sub = decode_meshcore(raw, subscribed_channels({"meshcore_channels": [{"name": "#hamradio"}]}))
     assert with_sub["chan_name"] == "#hamradio"
