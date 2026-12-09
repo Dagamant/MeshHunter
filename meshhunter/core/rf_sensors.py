@@ -232,7 +232,9 @@ class BurstDetector:
     freq_mhz (centre), bandwidth_khz, power_db (dBFS over the burst's
     bandwidth, the same scale as rtl_433's rssi), snr_db, duration_ms (time
     it was actually on), hop_hz, clipped (it runs off the edge of the view,
-    so frequency and bandwidth are partial). finish() returns whatever is
+    so frequency and bandwidth are partial), flatness_db (mean over peak of
+    its max-hold spectrum: near 0 for a LoRa chirp, well below for FSK/OOK;
+    see core/signal_id). finish() returns whatever is
     still on.
 
     Each chunk is cut into ~group_s spectra; their max shows short bursts
@@ -289,15 +291,19 @@ class BurstDetector:
         hot[: self.k0] = False
         hot[self.k1:] = False
         found = []
-        for a, b in _runs(hot, min_len=self.min_bins):
+        # Join pieces up to 25 kHz apart: 2-FSK shows as two peaks with a
+        # dip between them, and is one signal.
+        for a, b in _runs(hot, max_gap=max(2, round(25_000 / self.bin_hz)), min_len=self.min_bins):
             seg = g[:, a: b + 1]
             loudest = int(np.argmax(seg.max(axis=1)))
             power = 10 * np.log10(np.sum(10 ** (seg[loudest] / 10))) - self.enbw_db
             on = int(((seg - self.floor[a: b + 1]).max(axis=1) > thr).sum())
+            held = 10 ** (peak[a: b + 1] / 10)  # max-hold: a chirp fills its band evenly
             found.append({
                 "lo": self._hz(a) - self.bin_hz / 2, "hi": self._hz(b) + self.bin_hz / 2, "power": float(power),
                 "snr": float((peak[a: b + 1] - self.floor[a: b + 1]).max()), "on_s": on * group_s,
                 "clipped": a <= self.k0 or b >= self.k1 - 1,
+                "flat": float(10 * np.log10(held.mean() / held.max())),
             })
         # Floor: down fast, up slowly, and very slowly under a signal.
         d = quiet - self.floor
@@ -309,9 +315,11 @@ class BurstDetector:
             hit = next((a for a in self.active if f["lo"] <= a["hi"] + slack and a["lo"] <= f["hi"] + slack), None)
             if hit is None:
                 hit = {"lo": f["lo"], "hi": f["hi"], "power": f["power"], "snr": f["snr"], "on_s": 0.0,
-                       "start": t - dur, "last": t, "clipped": False}
+                       "start": t - dur, "last": t, "clipped": False, "flat": f["flat"]}
                 self.active.append(hit)
             else:
+                if f["power"] > hit["power"]:
+                    hit["flat"] = f["flat"]
                 hit["lo"], hit["hi"] = min(hit["lo"], f["lo"]), max(hit["hi"], f["hi"])
                 hit["power"], hit["snr"] = max(hit["power"], f["power"]), max(hit["snr"], f["snr"])
             hit["on_s"] += f["on_s"]
@@ -335,7 +343,7 @@ class BurstDetector:
             "freq_mhz": round((a["lo"] + a["hi"]) / 2e6, 4), "bandwidth_khz": round((a["hi"] - a["lo"]) / 1e3, 1),
             "power_db": round(a["power"], 1), "snr_db": round(a["snr"], 1),
             "duration_ms": round(max(a["on_s"], 0.0) * 1000), "hop_hz": self.center_hz,
-            "clipped": a["clipped"],
+            "clipped": a["clipped"], "flatness_db": round(a["flat"], 1),
         }
 
 
@@ -645,7 +653,8 @@ class SensorLog:
             pass
 
 
-SIGNAL_FIELDS = ["time", "freq_mhz", "bandwidth_khz", "power_db", "snr_db", "duration_ms", "hop_mhz", "lat", "lon"]
+SIGNAL_FIELDS = ["time", "freq_mhz", "bandwidth_khz", "power_db", "snr_db", "duration_ms", "flatness_db",
+                 "hop_mhz", "likely", "lat", "lon"]
 
 
 def signal_key(burst, grid_mhz=0.025):
@@ -653,28 +662,67 @@ def signal_key(burst, grid_mhz=0.025):
     return f"signal|{round(burst['freq_mhz'] / grid_mhz) * grid_mhz:.3f}"
 
 
+def _similar(a, b):
+    """Could two bursts on different frequencies be the same hopping device?"""
+    def ratio(x, y):
+        return max(x, y) / max(min(x, y), 1e-6)
+
+    return (abs(a["freq_mhz"] - b["freq_mhz"]) <= 15 and ratio(a["bandwidth_khz"], b["bandwidth_khz"]) <= 1.6
+            and ratio(max(a["duration_ms"], 5), max(b["duration_ms"], 5)) <= 2.5)
+
+
 class SignalLog:
     """Undecoded bursts: appends every one to rf_signals.csv and keeps one
     row per frequency slot for this session, shaped like a SensorLog row
     (category "Signal") so the Sensors table can show it alongside the
-    decoded devices."""
+    decoded devices. Each row carries best guesses at what's transmitting
+    (core/signal_id), from the slot's typical bandwidth, burst length,
+    repeat interval and spectrum shape, and whether similar bursts are
+    hopping across nearby frequencies."""
+
+    KEEP_PER_SLOT = 30
+    HOP_WINDOW_S = 60
 
     def __init__(self, csv_path=RF_SIGNALS_CSV_PATH):
         self.csv_path = csv_path
         self.rows = {}
+        self._bursts = {}  # key -> recent bursts in that slot
+        self._recent = []  # (key, burst) across all slots, last HOP_WINDOW_S
+        self._fields = None
+
+    def _hop_slots(self, key, burst):
+        now = burst.get("end_ts") or burst.get("start_ts")
+        if now is not None:
+            self._recent = [(k, b) for k, b in self._recent
+                            if b.get("end_ts") is None or now - b["end_ts"] <= self.HOP_WINDOW_S]
+        self._recent.append((key, burst))
+        return len({k for k, b in self._recent if _similar(b, burst)})
 
     def add(self, burst):
         """Record one burst; returns (row, is_new)."""
+        from .signal_id import identify, slot_stats, summarize
+
         key = signal_key(burst)
         row = self.rows.get(key)
         is_new = row is None
         if is_new:
             row = {f: "" for f in CSV_FIELDS}
-            row.update(key=key, category="Signal", model="Undecoded signal", first_seen=burst["time"], count="0")
+            row.update(key=key, category="Signal", model="Undecoded signal", first_seen=burst["time"], count="0",
+                       hop_slots=0)
             self.rows[key] = row
+        recent = self._bursts.setdefault(key, [])
+        recent.append(burst)
+        del recent[: -self.KEEP_PER_SLOT]
+        row["hop_slots"] = max(row["hop_slots"], self._hop_slots(key, burst))
+        stats = slot_stats(recent, row["hop_slots"])
+        guesses = identify(stats)
+        row["guesses"] = guesses
+        row["likely"] = summarize(guesses)
+        top = guesses[0] if guesses else None
+        row["model"] = f"{top.name}?" if top is not None else "Unknown signal"
         row["last_seen"] = burst["time"]
         row["count"] = str(int(row["count"]) + 1)
-        row["freq_mhz"] = f"{burst['freq_mhz']:.3f}"
+        row["freq_mhz"] = f"{stats['freq_mhz']:.3f}"
         row["last_rssi"] = f"{burst['power_db']:.1f}"
         row["last_snr"] = f"{burst['snr_db']:.1f}"
         best = row.get("best_rssi")
@@ -683,18 +731,38 @@ class SignalLog:
             if burst.get("lat") is not None:
                 row["lat"], row["lon"] = f"{burst['lat']:.6f}", f"{burst['lon']:.6f}"
         edge = " (at edge of view)" if burst.get("clipped") else ""
-        row["readings"] = f"{burst['bandwidth_khz']:.0f} kHz wide{edge} · {burst['duration_ms']} ms · not decoded"
+        parts = [f"{stats['bandwidth_khz']:.0f} kHz wide{edge}", f"{stats['duration_ms']:.0f} ms"]
+        if stats.get("interval_s"):
+            parts.append(f"every ~{stats['interval_s']:.0f} s")
+        if row["hop_slots"] >= 4:
+            parts.append(f"hopping ({row['hop_slots']} ch)")
+        if top is not None:
+            parts.append(f"{top.confidence}: {top.name}")
+            if len(guesses) > 1:
+                parts.append("or " + ", ".join(g.name for g in guesses[1:]))
+        else:
+            parts.append("not decoded")
+        row["readings"] = " · ".join(parts)
         row["last_json"] = json.dumps({k: v for k, v in burst.items() if not k.endswith("_ts") and k != "clipped"},
                                       separators=(",", ":"))
-        self._append(burst)
+        self._append({**burst, "likely": top.name if top is not None else ""})
         return row, is_new
 
     def _append(self, burst):
         try:
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
-            new_file = not self.csv_path.exists()
+            if self._fields is None:
+                # Keep an older file's columns rather than mixing two layouts.
+                try:
+                    with self.csv_path.open(newline="", encoding="utf-8", errors="replace") as f:
+                        self._fields = next(csv.reader(f), None) or None
+                except OSError:
+                    self._fields = None
+            new_file = self._fields is None
+            fields = self._fields or SIGNAL_FIELDS
+            self._fields = fields
             with self.csv_path.open("a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=SIGNAL_FIELDS, extrasaction="ignore")
+                writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
                 if new_file:
                     writer.writeheader()
                 writer.writerow({**burst, "hop_mhz": f"{burst.get('hop_hz', 0) / 1e6:.3f}"})

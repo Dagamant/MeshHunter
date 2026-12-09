@@ -87,21 +87,63 @@ def test_detector_flags_signals_at_the_edge():
     assert bursts and all(b["clipped"] for b in bursts)
 
 
-def test_signal_log_groups_by_frequency(tmp_path):
+def test_detector_measures_spectrum_shape():
+    rng = np.random.default_rng(4)
+    lora = _run_detector([_noise(rng) for _ in range(5)] + [_noise(rng) + _chirp(200_000, 125_000)] * 2)
+    # 2-FSK, +-40 kHz deviation, random bits at 20 kbps.
+    bits = rng.integers(0, 2, CHUNK // 120 + 1)
+    dev = np.repeat(np.where(bits == 1, 40_000, -40_000), 120)[:CHUNK]
+    fsk_sig = 0.05 * np.exp(2j * np.pi * np.cumsum(-300_000 + dev) / RATE)
+    fsk = _run_detector([_noise(rng) for _ in range(5)] + [_noise(rng) + fsk_sig] * 2)
+    assert lora[0]["flatness_db"] > -4.5
+    assert len(fsk) == 1  # both tones are one signal
+    assert fsk[0]["flatness_db"] < -7
+
+
+def _burst(freq, t, **kw):
+    base = {"time": "2026-12-09T01:00:00", "bandwidth_khz": 245.0, "power_db": -30.0, "snr_db": 15.0,
+            "duration_ms": 600, "hop_hz": 906_042_000, "start_ts": t, "end_ts": t + 0.6, "clipped": False,
+            "flatness_db": -2.0, "freq_mhz": freq}
+    return {**base, **kw}
+
+
+def test_signal_log_groups_by_frequency_and_guesses(tmp_path):
     log = R.SignalLog(tmp_path / "sig.csv")
-    base = {"time": "2026-12-09T01:00:00", "bandwidth_khz": 125.0, "power_db": -30.0, "snr_db": 15.0,
-            "duration_ms": 80, "hop_hz": 906_042_000, "start_ts": 1.0, "end_ts": 2.0, "clipped": False}
-    row, new = log.add({**base, "freq_mhz": 906.874})
+    row, new = log.add(_burst(906.874, 100.0))
     assert new and row["category"] == "Signal" and row["freq_mhz"] == "906.874"
-    row, new = log.add({**base, "freq_mhz": 906.880, "power_db": -20.0, "time": "2026-12-09T01:00:05"})
+    assert row["model"].startswith("Meshtastic LongFast")
+    row, new = log.add(_burst(906.880, 130.0, power_db=-20.0, time="2026-12-09T01:00:30"))
     assert not new and row["count"] == "2" and row["best_rssi"] == "-20.0"
-    assert row["last_seen"] == "2026-12-09T01:00:05"
-    assert "125 kHz wide" in row["readings"] and "not decoded" in row["readings"]
-    _, new = log.add({**base, "freq_mhz": 915.2})
+    assert row["last_seen"] == "2026-12-09T01:00:30"
+    assert "245 kHz wide" in row["readings"] and "every ~30 s" in row["readings"]
+    assert "likely: Meshtastic LongFast" in row["readings"]
+    assert row["guesses"][0].kind == "mesh"
+    _, new = log.add(_burst(921.33, 140.0, bandwidth_khz=8, duration_ms=30, flatness_db=None))
     assert new and len(log.rows) == 2
+    assert log.rows["signal|921.325"]["model"] == "Unknown signal"
     with (tmp_path / "sig.csv").open(encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     assert len(rows) == 3 and rows[0]["freq_mhz"] == "906.874" and rows[0]["hop_mhz"] == "906.042"
+    assert rows[0]["likely"].startswith("Meshtastic LongFast") and rows[2]["likely"] == ""
+
+
+def test_signal_log_spots_hopping(tmp_path):
+    log = R.SignalLog(tmp_path / "sig.csv")
+    for i, f in enumerate((911.2, 912.05, 912.7, 913.35, 914.1, 911.6)):
+        row, _ = log.add(_burst(f, 10.0 + i, bandwidth_khz=40, duration_ms=10, flatness_db=-9))
+    assert row["hop_slots"] >= 4 and "hopping" in row["readings"]
+    assert row["guesses"][0].kind == "meter"
+    # A burst a different shape doesn't count towards the hop.
+    lone, _ = log.add(_burst(913.9, 16.0, bandwidth_khz=250, duration_ms=600))
+    assert lone["hop_slots"] == 1
+
+
+def test_signal_log_keeps_an_older_files_columns(tmp_path):
+    path = tmp_path / "sig.csv"
+    path.write_text("time,freq_mhz\n2026-01-01T00:00:00,900.000\n", encoding="utf-8")
+    R.SignalLog(path).add(_burst(906.875, 1.0))
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "time,freq_mhz" and lines[-1] == "2026-12-09T01:00:00,906.875"
 
 
 class FakeSdr:

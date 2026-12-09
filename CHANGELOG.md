@@ -26,6 +26,11 @@ CardputerZero port and the Python package share one version number.
   (Bands ▾ → Scan all of 902–928 MHz, on by default). The decode hops only
   covered about 911–918 MHz, so most of the band was never listened to.
 
+- Undecoded signals come with best guesses at what's transmitting
+  (Meshtastic preset, MeshCore, LoRaWAN, Z-Wave, utility meters, RFID readers,
+  Wi-Fi HaLow and more), from their frequency, bandwidth, burst length, repeat
+  interval, frequency hopping and spectrum shape. Hover a row for the reasons.
+
 ### Changed
 - Sensors mode reads the RTL-SDR itself and pipes the samples to rtl_433
   (`rtl_433 -r cu8:-`) instead of letting rtl_433 open the dongle.

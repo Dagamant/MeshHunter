@@ -418,6 +418,19 @@ burst on each frequency is also written to the log. Steady carriers (the
 dongle's own spurs, an always-on transmitter) fade into the noise floor
 after a few seconds and aren't listed.
 
+Each Signal row also guesses what's transmitting (`core/signal_id.py`). It
+scores the slot's frequency, typical bandwidth and burst length, how often
+it repeats, whether similar bursts are hopping across nearby frequencies,
+and whether the spectrum is flat like a LoRa chirp or peaky like FSK/OOK,
+against known 900 MHz signatures: Meshtastic presets (default slots and
+custom channels), MeshCore, LoRaWAN uplinks and gateway downlinks, Z-Wave,
+915 MHz weather sensors, Itron ERT / Neptune R900 and mesh smart meters,
+Davis weather stations, UHF RFID readers, Wi-Fi HaLow, Sigfox and
+narrowband FM voice, plus 315 / 345 / 433 MHz remotes and sensors. The best
+guess shows as the row's model, the rest in its readings, and hovering the
+row lists every guess with why it fits. These are guesses from the outside
+of a signal, not decodes.
+
 ### Results
 
 Each device gets one row in the table: type, model, ID, latest readings,
