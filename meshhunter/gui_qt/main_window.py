@@ -235,6 +235,7 @@ class MainWindow(QMainWindow):
         self.waterfall_panel = WaterfallPanel(
             graph_width=ui.get("ui_rf_graph_width"), gain_db=ui.get("sdr_gain"),
             sensors=True, rf_mode=ui.get("rf_mode", "waterfall"), rf_extras=ui.get("rf_sensor_extras", []),
+            rf_scan=ui.get("rf_scan_band", True),
             rf_dwell_s=ui.get("rf_sensor_dwell_s", 20), rtl_433_exe=ui.get("rtl_433_path", ""),
         )
         self.waterfall_panel.radio_pills_when_multi = False
@@ -444,6 +445,7 @@ class MainWindow(QMainWindow):
         self.inspector.closed.connect(self._close_inspector)
         self.waterfall_panel.rf_mode_changed.connect(lambda m: self._save_ui_value("rf_mode", m))
         self.waterfall_panel.rf_extras_changed.connect(lambda x: self._save_ui_value("rf_sensor_extras", x))
+        self.waterfall_panel.rf_scan_changed.connect(lambda x: self._save_ui_value("rf_scan_band", x))
         self.waterfall_panel.device_present_changed.connect(self._on_rf_device)
         self.waterfall_panel.sensor_count_changed.connect(self.stats_strip.set_sensor_count)
         self.bridge.sniffer_radios.connect(self._on_sniffer_radios)

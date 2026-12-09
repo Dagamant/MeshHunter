@@ -43,6 +43,9 @@ LORA_PACKETS_CSV_PATH = DATA_DIR / "lora_packets.csv"
 # raw decode as JSON lines. See core/rf_sensors.py.
 RF_SENSORS_CSV_PATH = DATA_DIR / "rf_sensors.csv"
 RF_SENSORS_RAW_PATH = DATA_DIR / "rf_sensors.jsonl"
+# Every burst Sensors mode saw that rtl_433 didn't decode (frequency,
+# bandwidth, power, duration). See core/rf_sensors.SignalLog.
+RF_SIGNALS_CSV_PATH = DATA_DIR / "rf_signals.csv"
 
 # Node types (beyond repeaters, handled separately) that only get
 # logged/uploaded when they've advertised real coordinates (contacts with

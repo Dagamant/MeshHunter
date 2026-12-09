@@ -24,7 +24,16 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.band_plan import BANDS
-from ...core.rf_sensors import EXTRA_HOPS, Rtl433Worker, SensorLog, classify, readings, rtl_433_path
+from ...core.rf_sensors import (
+    EXTRA_HOPS,
+    Rtl433Worker,
+    SensorLog,
+    SignalLog,
+    classify,
+    hop_plan,
+    readings,
+    rtl_433_path,
+)
 from ...core.rtlsdr import SweepWaterfallWorker, rtlsdr_device_count
 from ...core.waterfall_model import NOISE_HEADROOM_DB, ROWS_PER_SECOND, SCALE_SPAN_DB, WaterfallModel
 from ..theme import ACCENT, DANGER_HOVER_BORDER, DIM, INK, LINE, LOG_WARN, TXT, pick_mono_font
@@ -210,6 +219,7 @@ class WaterfallPanel(QWidget):
     _sdr_error = Signal(object)
     # Same for the rtl_433 worker (Sensors mode).
     _rf_event = Signal(object)
+    _rf_signal = Signal(object)
     _rf_hop = Signal(object)
     _rf_error = Signal(object)
 
@@ -218,6 +228,7 @@ class WaterfallPanel(QWidget):
     # and how many devices were decoded this session.
     rf_mode_changed = Signal(str)
     rf_extras_changed = Signal(list)
+    rf_scan_changed = Signal(bool)
     device_present_changed = Signal(bool)
     sensor_count_changed = Signal(int)
 
@@ -234,13 +245,14 @@ class WaterfallPanel(QWidget):
              ("Gain 49 dB", 49.6))
 
     def __init__(self, parent=None, graph_width=None, gain_db=None, *, sensors=False, rf_mode="waterfall",
-                 rf_extras=(), rf_dwell_s=20, rtl_433_exe=""):
+                 rf_extras=(), rf_scan=True, rf_dwell_s=20, rtl_433_exe=""):
         super().__init__(parent)
         # sensors=True (desktop): the Waterfall | Sensors switch, and the RF
         # band runs from an RTL-SDR alone, without a sniffer.
         self.sensors_enabled = sensors
         self.rf_mode = rf_mode if sensors else "waterfall"
         self._rf_extras = list(rf_extras)
+        self._rf_scan = bool(rf_scan)
         self._rf_dwell_s = rf_dwell_s
         self._rtl_433_exe = rtl_433_exe
         self.gps_state = None  # set by the main window; tags sensor decodes
@@ -290,6 +302,12 @@ class WaterfallPanel(QWidget):
         bands_menu = QMenu(self.bands_button)
         always = bands_menu.addAction("902–928 MHz: meters, weather, doorbells (always)")
         always.setEnabled(False)
+        self._scan_action = bands_menu.addAction("Scan all of 902–928 MHz for undecoded signals")
+        self._scan_action.setCheckable(True)
+        self._scan_action.setChecked(self._rf_scan)
+        self._scan_action.setToolTip("Short hops across the rest of the band, so LoRa, Meshtastic and other "
+                                     "signals rtl_433 can't decode still show up with their frequency")
+        self._scan_action.toggled.connect(self._on_scan_toggled)
         bands_menu.addSeparator()
         self._extra_actions = {}
         for key, (_, _, what) in EXTRA_HOPS.items():
@@ -380,10 +398,12 @@ class WaterfallPanel(QWidget):
         self._rf_gen = 0
         self._rf_hop_info = None  # (freq Hz, sample rate, dwell s, description, started monotonic)
         self._rf_status = ""  # last error / busy text
-        self._rf_missing = False  # rtl_433 not installed: don't keep retrying
+        self._rf_missing = False  # rtl_433 not installed: only undecoded signals are shown
         self._sensor_log = None  # SensorLog, created on first use (loads the CSV)
+        self._signal_log = None  # SignalLog: undecoded bursts this session
         self._device_present = None
         self._rf_event.connect(self._on_rf_event)
+        self._rf_signal.connect(self._on_rf_signal)
         self._rf_hop.connect(self._on_rf_hop)
         self._rf_error.connect(self._on_rf_error)
         self._header_timer = QTimer(self)  # hop countdown
@@ -532,18 +552,20 @@ class WaterfallPanel(QWidget):
     def _sensors_text(self):
         if not self._device_present:
             return "rtl_433 · no RTL-SDR plugged in"
-        if self._rf_missing:
-            return "rtl_433 · not installed"
         n = self.sensor_table.device_count()
         devices = f"{n} device" + ("" if n == 1 else "s")
-        if self._rf_status:
+        k = self.sensor_table.signal_count()
+        devices += f" · {k} undecoded signal" + ("" if k == 1 else "s")
+        if self._rf_missing:
+            devices += " · rtl_433 not installed"
+        if self._rf_status and not self._rf_missing:
             return f"rtl_433 · {self._rf_status} · {devices}"
         hop = self._rf_hop_info
         if hop is None:
             return f"rtl_433 · starting… · {devices}"
         freq, _, dwell, what, started = hop
         left = max(0, int(dwell - (time.monotonic() - started)))
-        hops = 3 + len(self._rf_extras)
+        hops = len(hop_plan(self._rf_extras, self._rf_scan))
         return f"rtl_433 · {freq / 1e6:.3f} MHz · next hop in {left} s · {hops} bands · {devices}"
 
     def add_stat(self, payload):
@@ -616,7 +638,7 @@ class WaterfallPanel(QWidget):
             return
         if self.rf_mode == "sensors":
             self._stop_sdr()
-            if self._rf_worker is None and present and not self._rf_missing and time.monotonic() >= self._retry_at:
+            if self._rf_worker is None and present and time.monotonic() >= self._retry_at:
                 self._start_rf()
         else:
             self._stop_rf()
@@ -649,6 +671,13 @@ class WaterfallPanel(QWidget):
         self.rf_extras_changed.emit(list(self._rf_extras))
         self._show_source()
 
+    def _on_scan_toggled(self, checked):
+        self._rf_scan = bool(checked)
+        if self._rf_worker is not None:
+            self._rf_worker.scan = self._rf_scan  # from the next hop
+        self.rf_scan_changed.emit(self._rf_scan)
+        self._show_source()
+
     def _show_page(self):
         if self.rf_mode == "sensors" and self._rf_wanted():
             self.wf_stack.setCurrentWidget(self.sensor_table)
@@ -662,23 +691,31 @@ class WaterfallPanel(QWidget):
     def _start_rf(self):
         if self._sensor_log is None:
             self._sensor_log = SensorLog()
+        if self._signal_log is None:
+            self._signal_log = SignalLog()
         self._rf_gen += 1
         gen = self._rf_gen
         exe = rtl_433_path({"rtl_433_path": self._rtl_433_exe})
         worker = Rtl433Worker(
             on_event=lambda e: self._rf_event.emit((gen, e)),
+            on_signal=lambda b: self._rf_signal.emit((gen, b)),
             on_hop=lambda *hop: self._rf_hop.emit((gen, hop)),
             on_error=lambda msg: self._rf_error.emit((gen, msg)),
-            extras=self._rf_extras, dwell_s=self._rf_dwell_s, gain_db=self.gain_combo.currentData(),
+            extras=self._rf_extras, scan=self._rf_scan, dwell_s=self._rf_dwell_s, gain_db=self.gain_combo.currentData(),
             gps_state=self.gps_state, exe=exe,
         )
         self._rf_worker = worker
         self._rf_status = ""
         self._rf_hop_info = None
+        self._rf_missing = not exe
         if exe:
-            self.sensor_table.set_empty_text("Listening… sensors appear here as they transmit.\n"
+            self.sensor_table.set_empty_text("Listening… sensors appear here as they transmit, and anything "
+                                             "rtl_433 can't decode as an undecoded signal.\n"
                                              "Weather stations report every 16–60 s; meters every 30 s or so.")
-            self.log.emit("-- RTL-SDR: decoding sensors with rtl_433 --")
+            self.log.emit("-- RTL-SDR: decoding sensors with rtl_433, listing undecoded signals too --")
+        else:
+            self.sensor_table.set_empty_text("rtl_433 isn't installed, so nothing gets decoded, but signals "
+                                             "still appear here with their frequency as they're heard.")
         worker.start()
 
     def _stop_rf(self):
@@ -712,15 +749,26 @@ class WaterfallPanel(QWidget):
             self.sensor_count_changed.emit(len(self._sensor_log.session_keys))
         self._show_source()
 
+    def _on_rf_signal(self, payload):
+        gen, burst = payload
+        if gen != self._rf_gen or self._signal_log is None:
+            return
+        row, is_new = self._signal_log.add(burst)
+        self.sensor_table.add(row)
+        if is_new:
+            self.log.emit(f"-- RF signal (not decoded): {burst['freq_mhz']:.3f} MHz · "
+                          f"{burst['bandwidth_khz']:.0f} kHz wide · {burst['power_db']:.0f} dB · "
+                          f"SNR {burst['snr_db']:.0f} dB --")
+        self._show_source()
+
     def _on_rf_error(self, payload):
         gen, msg = payload
         if gen != self._rf_gen:
             return
-        self._rf_status = msg
         if "isn't installed" in msg:
             self._rf_missing = True
-            self._rf_worker = None
-            self.sensor_table.set_empty_text(msg)
+        else:
+            self._rf_status = msg
         self.log.emit(f"-- rtl_433: {msg} --")
         self._show_source()
 

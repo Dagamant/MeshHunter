@@ -367,6 +367,10 @@ rtl_433 must be installed separately:
 - Windows: the release zip from GitHub. Set `rtl_433_path` in `config.json`
   if it isn't on your PATH.
 
+Without rtl_433, Sensors mode still lists every signal it hears with its
+frequency (see [Undecoded signals](#undecoded-signals)); it just can't
+decode any of them.
+
 MeshHunter detects the dongle through librtlsdr, so that also has to be
 findable. Otherwise the RF band acts as if no dongle is plugged in.
 
@@ -387,6 +391,11 @@ actually transmit, `rf_sensor_dwell_s` (default 20) seconds each:
 | 915.0 MHz | US 915 MHz weather and home sensors: Ecowitt / Fine Offset / Ambient Weather, LaCrosse, F007TH, and others |
 | 916.6 MHz | Badger ORION water meters, Honeywell ActivLink doorbells |
 
+Those three only see about 911–918 MHz, so by default it also sweeps the
+rest of 902–928 MHz in 4-second scan hops (rtl_433 decodes there too).
+Turn that off under **Bands ▾ → Scan all of 902–928 MHz** (`rf_scan_band`)
+to spend all the time on the decode hops.
+
 **Bands ▾** adds bands outside 33 cm to the cycle. A 915 MHz antenna hears
 these less well.
 
@@ -395,15 +404,28 @@ these less well.
 - 433.92 MHz: AcuRite, Oregon Scientific, Bresser, LaCrosse 433, ThermoPro, and others.
 
 Some devices can't be decoded this way: Davis weather stations, Z-Wave,
-LoRaWAN, and Sensus / Landis+Gyr smart meters.
+LoRaWAN, Meshtastic / MeshCore, and Sensus / Landis+Gyr smart meters. They
+show up as undecoded signals instead.
+
+### Undecoded signals
+
+MeshHunter reads the dongle itself and feeds the samples to rtl_433, while
+watching the same samples for anything that rises 8 dB or more above the
+noise floor. A burst that rtl_433 doesn't decode gets a **Signal** row in the
+table, one per 25 kHz slot: frequency, bandwidth, duration, power (dBFS,
+the same scale as rtl_433's RSSI), SNR, how many bursts and when. The first
+burst on each frequency is also written to the log. Steady carriers (the
+dongle's own spurs, an always-on transmitter) fade into the noise floor
+after a few seconds and aren't listed.
 
 ### Results
 
 Each device gets one row in the table: type, model, ID, latest readings,
 signal, how often it was heard and when. Hover a row for the raw decode.
 History goes to `rf_sensors.csv` (one row per device, persists across
-sessions) and `rf_sensors.jsonl` (every raw decode) in the
-[data directory](#your-data). Nothing is uploaded.
+sessions), `rf_sensors.jsonl` (every raw decode) and `rf_signals.csv`
+(every undecoded burst) in the [data directory](#your-data). Nothing is
+uploaded.
 
 ## MeshCore channels
 
@@ -484,7 +506,7 @@ Two power-user sections only appear once you've added their keys to
 Other keys are covered in their sections: `meshcore_channels`
 ([MeshCore channels](#meshcore-channels)), `sniffer_custom_profiles` and
 `sniffer_meshtastic_channels` ([LoRa sniffer](#lora-sniffer)),
-`rtl_433_path` and `rf_sensor_dwell_s` ([RF sensors](#rf-sensors-rtl-sdr--rtl_433)).
+`rtl_433_path`, `rf_sensor_dwell_s` and `rf_scan_band` ([RF sensors](#rf-sensors-rtl-sdr--rtl_433)).
 
 ## Your data
 
@@ -502,6 +524,7 @@ checkout share it.
 | `sniffer_packets.jsonl` | Every sniffer packet, raw and decoded, for re-decoding later | Sniffer |
 | `lora_packets.csv` | Every packet the LoRa HAT heard, with your GPS position | LoRa HAT |
 | `rf_sensors.csv`, `rf_sensors.jsonl` | One row per RF sensor device, and every raw rtl_433 decode | RF sensors |
+| `rf_signals.csv` | Every burst Sensors mode heard but couldn't decode: frequency, bandwidth, power, duration | RF sensors |
 | `logs/` | The serial terminal log, one file per connection | All |
 | `channel_wordlist.txt` | Your extra names for [Find channels](#finding-channels-you-dont-have-a-key-for) (you create it) | You |
 
