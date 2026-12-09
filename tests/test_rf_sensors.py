@@ -1,6 +1,4 @@
 import csv
-import sys
-import textwrap
 
 import pytest
 
@@ -34,6 +32,19 @@ def test_hop_plan_order_and_extras():
     assert len(R.hop_plan(["nope"])) == 3  # unknown extras are ignored
 
 
+def test_scan_hops_cover_the_whole_band():
+    plan = R.hop_plan(["433"], scan=True)
+    assert [h[0] for h in plan[:3]] == [912_600_000, 915_000_000, 916_600_000]
+    assert plan[-1][0] == 433_920_000
+    scan = [h for h in plan if R.is_scan_hop(h)]
+    assert scan and not any(R.is_scan_hop(h) for h in R.hop_plan())
+    # Every 10 kHz of 902-928 MHz sits in the middle 75% (what BurstDetector
+    # looks at) of some 33 cm hop -- Meshtastic's 906.875 included.
+    views = [(c - r * 0.375, c + r * 0.375) for c, r, _ in plan if c < 1e9 and c > 900e6]
+    for f in range(902_000_000, 928_000_001, 10_000):
+        assert any(a <= f <= b for a, b in views), f
+
+
 def test_device_key():
     assert R.device_key({"model": "Acurite-Tower", "id": 1234, "channel": "A"}) == "Acurite-Tower|1234|A"
     assert R.device_key({}) == "?||"
@@ -51,10 +62,9 @@ def test_readings_formatting():
 
 
 def test_rtl_433_command():
-    cmd = R.rtl_433_command("/usr/bin/rtl_433", 915e6, 2.4e6, 20, gain_db=40.0)
-    assert cmd[:7] == ["/usr/bin/rtl_433", "-f", "915000000", "-s", "2400000", "-T", "20"]
-    assert cmd[-2:] == ["-g", "40"]
-    assert "-g" not in R.rtl_433_command("x", 1, 1, 1)
+    cmd = R.rtl_433_command("/usr/bin/rtl_433", 915e6, 2.4e6)
+    assert cmd[:7] == ["/usr/bin/rtl_433", "-r", "cu8:-", "-f", "915000000", "-s", "2400000"]
+    assert "-T" not in cmd and "json" in cmd
 
 
 def test_sensor_log_add_save_load(tmp_path):
@@ -94,47 +104,3 @@ def test_sensor_log_freq_from_event(tmp_path):
     assert row["best_rssi"] == "" and row["last_rssi"] == ""
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="fake rtl_433 is a POSIX script")
-def test_worker_parses_rtl_433_output(tmp_path):
-    """Run the worker against a stand-in rtl_433 that prints JSON lines."""
-    fake = tmp_path / "rtl_433"
-    fake.write_text(textwrap.dedent(f"""\
-        #!{sys.executable}
-        import json, sys
-        print("rtl_433 version x")
-        print("not json {{")
-        print("{{broken")
-        print(json.dumps({{"no_model": 1}}))
-        print(json.dumps({{"model": "Acurite-Tower", "id": 5, "temperature_C": 3.5, "time": "2026-11-21T00:00:00"}}))
-        sys.stdout.flush()
-        """))
-    fake.chmod(0o755)
-
-    class Gps:
-        fix = (40.5, -80.25)
-
-    events, hops, errors = [], [], []
-    worker = R.Rtl433Worker(events.append, lambda *a: hops.append(a), errors.append,
-                            exe=str(fake), gps_state=Gps())
-    # One hop is enough; stop the loop once it has run.
-    original = worker._run_hop
-
-    def run_once(*args):
-        result = original(*args)
-        worker._stop.set()
-        return result
-
-    worker._run_hop = run_once
-    worker.run()
-    assert errors == []
-    assert hops[0][0] == 912_600_000
-    assert len(events) == 1
-    ev = events[0]
-    assert ev["model"] == "Acurite-Tower" and ev["hop_hz"] == 912_600_000
-    assert (ev["lat"], ev["lon"]) == (40.5, -80.25)
-
-
-def test_worker_without_rtl_433_reports_install_hint():
-    errors = []
-    R.Rtl433Worker(lambda e: None, lambda *a: None, errors.append, exe="").run()
-    assert errors == [R.INSTALL_HINT]

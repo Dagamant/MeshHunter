@@ -9,6 +9,16 @@ those devices actually transmit, running one rtl_433 process per hop.
 (Our own loop rather than rtl_433's -H, since its sample rate is global and
 we want to know which frequency is live at any moment.)
 
+The worker reads the dongle itself and pipes the raw samples into rtl_433
+(-r cu8:-), so it also sees everything rtl_433 can't decode: BurstDetector
+finds anything that rises above the noise floor (LoRa / Meshtastic,
+frequency-hopping meters, unknown OOK/FSK gadgets), and bursts that no
+decode accounts for are reported as undecoded signals with their frequency,
+bandwidth, power and duration (SignalLog, rf_signals.csv). That works
+without rtl_433 installed too. Besides the decode hops below it also
+sweeps the rest of 902-928 MHz in short scan hops (SCAN_HOPS_33CM), since
+the decode hops only cover ~911-918 MHz.
+
 In 902-928 MHz (the default):
   912.6 MHz  Itron ERT meters (SCM, SCM+, IDM, NetIDM), Neptune R900 --
              these hop 910-920 MHz; 912.6 is rtlamr's usual centre
@@ -19,8 +29,9 @@ Optional extras outside 33 cm (the 915 MHz antenna hears these less well):
   315 MHz US TPMS and keyfobs; 345 MHz Honeywell 5800 / 2Gig security;
   433.92 MHz AcuRite, Oregon, Bresser, LaCrosse 433, ThermoPro...
 
-Not decodable this way: Davis Vantage (FHSS), Z-Wave, LoRaWAN, Sensus
-FlexNet and Landis+Gyr Gridstream.
+Not decodable this way: Davis Vantage (FHSS), Z-Wave, LoRaWAN, Meshtastic /
+MeshCore, Sensus FlexNet and Landis+Gyr Gridstream -- these show up as
+undecoded signals instead.
 
 SensorLog keeps one row per device (model + id + channel) in
 rf_sensors.csv, with where it was heard best, and appends every raw decode
@@ -29,6 +40,7 @@ to rf_sensors.jsonl.
 
 import csv
 import json
+import math
 import os
 import re
 import shutil
@@ -37,7 +49,12 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from .paths import RF_SENSORS_CSV_PATH, RF_SENSORS_RAW_PATH
+try:  # GUI-only dependency; only BurstDetector needs it
+    import numpy as np
+except ImportError:  # pragma: no cover - terminal-only installs
+    np = None
+
+from .paths import RF_SENSORS_CSV_PATH, RF_SENSORS_RAW_PATH, RF_SIGNALS_CSV_PATH
 
 # (centre Hz, sample rate, what's there)
 HOPS_33CM = [
@@ -51,7 +68,36 @@ EXTRA_HOPS = {
     "433": (433_920_000, 1_024_000, "433.92 MHz: AcuRite, Oregon, Bresser, LaCrosse 433, ThermoPro"),
 }
 DEFAULT_DWELL_S = 20
+SCAN_DWELL_S = 4  # per scan hop: long enough for busy channels, short enough to keep decoding
 BUSY_RETRY_S = 10
+BAND_33CM = (902_000_000, 928_000_000)
+
+SCAN_WHAT = "scanning 902–928 MHz for undecoded signals"
+
+
+def _scan_hops(lo_hz, hi_hz, covered, sample_rate=2_400_000, usable=0.66):
+    """Centres that fill the parts of lo_hz..hi_hz the `covered` hops don't
+    see (each hop sees the middle `usable` fraction of its sample rate)."""
+    seg = sample_rate * usable
+    spans = sorted((c - r * usable / 2, c + r * usable / 2) for c, r, _ in covered)
+    gaps, at = [], lo_hz
+    for a, b in spans:
+        if a > at:
+            gaps.append((at, min(a, hi_hz)))
+        at = max(at, b)
+    if at < hi_hz:
+        gaps.append((at, hi_hz))
+    centres = []
+    for a, b in gaps:
+        if b <= a:
+            continue
+        n = math.ceil((b - a) / seg)
+        step = (b - a) / n
+        centres += [int(round(a + step * (k + 0.5), -3)) for k in range(n)]
+    return [(c, sample_rate, SCAN_WHAT) for c in centres]
+
+
+SCAN_HOPS_33CM = _scan_hops(*BAND_33CM, HOPS_33CM)
 
 INSTALL_HINT = ("rtl_433 isn't installed. Install it (Debian/Ubuntu/Raspberry Pi OS: "
                 "sudo apt install rtl-433 · macOS: brew install rtl_433 · Windows: "
@@ -89,10 +135,16 @@ CSV_FIELDS = ["key", "category", "model", "id", "channel", "first_seen", "last_s
               "best_rssi", "last_rssi", "last_snr", "freq_mhz", "lat", "lon", "readings", "last_json"]
 
 
-def hop_plan(extras=()):
-    """[(centre Hz, sample rate, description)]: the 33 cm hops plus any
-    chosen extras ("315", "345", "433"), in that order."""
-    return list(HOPS_33CM) + [EXTRA_HOPS[k] for k in ("315", "345", "433") if k in set(extras or ())]
+def hop_plan(extras=(), scan=False):
+    """[(centre Hz, sample rate, description)]: the 33 cm hops, then (with
+    scan) the hops that cover the rest of 902-928 MHz, then any chosen
+    extras ("315", "345", "433"), in that order."""
+    scan_hops = list(SCAN_HOPS_33CM) if scan else []
+    return list(HOPS_33CM) + scan_hops + [EXTRA_HOPS[k] for k in ("315", "345", "433") if k in set(extras or ())]
+
+
+def is_scan_hop(hop):
+    return hop[2] == SCAN_WHAT
 
 
 def classify(model):
@@ -144,33 +196,186 @@ def rtl_433_path(config=None):
     return next((p for p in ("/opt/homebrew/bin/rtl_433", "/usr/local/bin/rtl_433") if os.access(p, os.X_OK)), "")
 
 
-def rtl_433_command(exe, freq_hz, sample_rate, dwell_s, gain_db=None):
-    cmd = [exe, "-f", str(int(freq_hz)), "-s", str(int(sample_rate)), "-T", str(int(dwell_s)),
-           "-F", "json", "-M", "level", "-M", "time:iso:utc", "-M", "protocol"]
-    if gain_db is not None:
-        cmd += ["-g", f"{gain_db:g}"]
-    return cmd
+def rtl_433_command(exe, freq_hz, sample_rate):
+    """rtl_433 decoding raw cu8 samples from its stdin (we own the dongle,
+    see Rtl433Worker); it runs until stdin closes."""
+    return [exe, "-r", "cu8:-", "-f", str(int(freq_hz)), "-s", str(int(sample_rate)),
+            "-F", "json", "-M", "level", "-M", "time:iso:utc", "-M", "protocol"]
+
+
+def _iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _runs(mask, max_gap=2, min_len=2):
+    """[(first, last)] index runs where mask is True, joining runs split by
+    at most max_gap False entries and dropping runs shorter than min_len."""
+    idx = np.flatnonzero(mask)
+    if not len(idx):
+        return []
+    out, start, prev = [], idx[0], idx[0]
+    for i in idx[1:]:
+        if i - prev > max_gap + 1:
+            out.append((start, prev))
+            start = i
+        prev = i
+    out.append((start, prev))
+    return [(int(a), int(b)) for a, b in out if b - a + 1 >= min_len]
+
+
+class BurstDetector:
+    """Finds transmissions in an IQ stream at one tuning: anything that
+    rises threshold_db above a per-bin noise floor, whatever its modulation.
+
+    feed(iq, t) takes a chunk of samples (t = wall-clock time at its end)
+    and returns the bursts that ended in it, as dicts: time (ISO UTC start),
+    freq_mhz (centre), bandwidth_khz, power_db (dBFS over the burst's
+    bandwidth, the same scale as rtl_433's rssi), snr_db, duration_ms (time
+    it was actually on), hop_hz, clipped (it runs off the edge of the view,
+    so frequency and bandwidth are partial). finish() returns whatever is
+    still on.
+
+    Each chunk is cut into ~group_s spectra; their max shows short bursts
+    at full strength, their min tracks the floor. The floor follows the
+    quiet level quickly and a steady carrier very slowly, so birdies and
+    the DC spike fade into it instead of being reported forever. The outer
+    edge_frac of the view is ignored: the dongle's filter rolls off there.
+    """
+
+    def __init__(self, center_hz, sample_rate, fft_size=1024, group_s=0.01, threshold_db=8.0, min_bins=2,
+                 edge_frac=0.125, max_burst_s=5.0):
+        self.center_hz = center_hz
+        self.sample_rate = sample_rate
+        self.fft_size = fft_size
+        self.bin_hz = sample_rate / fft_size
+        self.group = max(1, round(group_s * sample_rate / fft_size))
+        self.threshold_db = threshold_db
+        self.min_bins = min_bins
+        self.k0 = int(fft_size * edge_frac)
+        self.k1 = fft_size - self.k0
+        self.max_burst_s = max_burst_s
+        self.window = np.hanning(fft_size).astype(np.float32)
+        self.norm = 10 * np.log10(np.sum(self.window) ** 2)
+        self.enbw_db = 10 * np.log10(fft_size * np.sum(self.window ** 2) / np.sum(self.window) ** 2)
+        self.floor = None
+        self.active = []
+
+    def _spectra(self, iq):
+        n = len(iq) // self.fft_size
+        if n == 0:
+            return None
+        iq = iq[: n * self.fft_size]
+        blocks = (iq - iq.mean()).reshape(n, self.fft_size) * self.window
+        p = np.fft.fftshift(np.abs(np.fft.fft(blocks, axis=1)) ** 2, axes=1)
+        group = min(self.group, n)
+        groups = n // group
+        p = p[: groups * group].reshape(groups, group, self.fft_size).mean(axis=1)
+        return 10 * np.log10(p + 1e-12) - self.norm
+
+    def _hz(self, k):
+        return self.center_hz + (k - self.fft_size / 2) * self.bin_hz
+
+    def feed(self, iq, t):
+        g = self._spectra(iq)
+        if g is None:
+            return []
+        dur = len(iq) / self.sample_rate
+        group_s = dur / len(g)
+        quiet, peak = g.min(axis=0), g.max(axis=0)
+        if self.floor is None:
+            self.floor = quiet.copy()
+        thr = self.threshold_db
+        hot = peak - self.floor > thr
+        hot[: self.k0] = False
+        hot[self.k1:] = False
+        found = []
+        for a, b in _runs(hot, min_len=self.min_bins):
+            seg = g[:, a: b + 1]
+            loudest = int(np.argmax(seg.max(axis=1)))
+            power = 10 * np.log10(np.sum(10 ** (seg[loudest] / 10))) - self.enbw_db
+            on = int(((seg - self.floor[a: b + 1]).max(axis=1) > thr).sum())
+            found.append({
+                "lo": self._hz(a) - self.bin_hz / 2, "hi": self._hz(b) + self.bin_hz / 2, "power": float(power),
+                "snr": float((peak[a: b + 1] - self.floor[a: b + 1]).max()), "on_s": on * group_s,
+                "clipped": a <= self.k0 or b >= self.k1 - 1,
+            })
+        # Floor: down fast, up slowly, and very slowly under a signal.
+        d = quiet - self.floor
+        self.floor += np.where(d < 0, 0.3, np.where(d < thr, 0.05, 0.003)) * d
+
+        matched, finished = [], []
+        slack = 2 * self.bin_hz
+        for f in found:
+            hit = next((a for a in self.active if f["lo"] <= a["hi"] + slack and a["lo"] <= f["hi"] + slack), None)
+            if hit is None:
+                hit = {"lo": f["lo"], "hi": f["hi"], "power": f["power"], "snr": f["snr"], "on_s": 0.0,
+                       "start": t - dur, "last": t, "clipped": False}
+                self.active.append(hit)
+            else:
+                hit["lo"], hit["hi"] = min(hit["lo"], f["lo"]), max(hit["hi"], f["hi"])
+                hit["power"], hit["snr"] = max(hit["power"], f["power"]), max(hit["snr"], f["snr"])
+            hit["on_s"] += f["on_s"]
+            hit["clipped"] = hit["clipped"] or f["clipped"]
+            hit["last"] = t
+            if hit not in matched:
+                matched.append(hit)
+        for a in list(self.active):
+            if a not in matched or a["last"] - a["start"] >= self.max_burst_s:
+                self.active.remove(a)
+                finished.append(a)
+        return [self._event(a) for a in finished]
+
+    def finish(self):
+        done, self.active = self.active, []
+        return [self._event(a) for a in done]
+
+    def _event(self, a):
+        return {
+            "time": _iso(a["start"]), "start_ts": a["start"], "end_ts": a["last"],
+            "freq_mhz": round((a["lo"] + a["hi"]) / 2e6, 4), "bandwidth_khz": round((a["hi"] - a["lo"]) / 1e3, 1),
+            "power_db": round(a["power"], 1), "snr_db": round(a["snr"], 1),
+            "duration_ms": round(max(a["on_s"], 0.0) * 1000), "hop_hz": self.center_hz,
+            "clipped": a["clipped"],
+        }
 
 
 class Rtl433Worker(threading.Thread):
-    """Hops rtl_433 across hop_plan(extras), dwell_s per hop. Callbacks run
-    on this thread: on_event(dict) per decode (with hop_hz, time and the
-    GPS fix added), on_hop(freq_hz, sample_rate, dwell_s, description) as
-    each hop starts, on_error(text) for problems (it keeps retrying unless
-    rtl_433 is missing)."""
+    """Hops the RTL-SDR across hop_plan(extras, scan), dwell_s per decode
+    hop and SCAN_DWELL_S per scan hop. It reads the dongle itself: every
+    chunk goes both to an rtl_433 process for decoding (if installed) and
+    to a BurstDetector, and bursts no decode accounts for are reported as
+    undecoded signals.
 
-    def __init__(self, on_event, on_hop, on_error, *, extras=(), dwell_s=DEFAULT_DWELL_S, gain_db=None,
-                 gps_state=None, exe=None):
+    Callbacks run on worker threads: on_event(dict) per decode (with
+    hop_hz, time and the GPS fix added), on_signal(dict) per undecoded
+    burst (see BurstDetector, plus the GPS fix), on_hop(freq_hz,
+    sample_rate, dwell_s, description) as each hop starts, on_error(text)
+    for problems (it keeps retrying; without rtl_433 it reports
+    INSTALL_HINT once and carries on detecting)."""
+
+    CHUNK_SAMPLES = 131_072  # ~55 ms at 2.4 MS/s per read
+    SETTLE_SAMPLES = 32_768  # dropped after each retune while the PLL settles
+    HOLD_S = 1.5  # a burst waits this long for rtl_433 to claim it before it's "undecoded"
+    CLAIM_MHZ = 0.15  # a decode claims bursts this close to its reported frequency
+
+    def __init__(self, on_event, on_hop, on_error, *, on_signal=None, extras=(), scan=True,
+                 dwell_s=DEFAULT_DWELL_S, gain_db=None, gps_state=None, exe=None, sdr_factory=None):
         super().__init__(daemon=True, name="rtl_433")
         self.on_event, self.on_hop, self.on_error = on_event, on_hop, on_error
+        self.on_signal = on_signal or (lambda s: None)
         self.extras = list(extras)  # read at each hop, so changes apply at the next one
+        self.scan = scan  # likewise
         self.dwell_s = max(5, int(dwell_s or DEFAULT_DWELL_S))
         self.gain_db = gain_db
         self.gps_state = gps_state
         self.exe = exe if exe is not None else rtl_433_path()
+        self._sdr_factory = sdr_factory
         self._stop = threading.Event()
         self._proc = None
         self._lock = threading.Lock()
+        self._rate = None
+        self._pending = []  # bursts waiting out HOLD_S
+        self._decodes = []  # (monotonic-free wall time, freq MHz or None) of recent decodes
 
     def stop(self):
         self._stop.set()
@@ -186,44 +391,69 @@ class Rtl433Worker(threading.Thread):
         if proc is not None and proc.poll() is None:
             proc.kill()
 
+    def _open_sdr(self):
+        if self._sdr_factory is not None:
+            return self._sdr_factory()
+        from .rtlsdr import RtlSdr
+
+        return RtlSdr()
+
     def run(self):
         if not self.exe:
             self.on_error(INSTALL_HINT)
-            return
+        sdr = None
         index = 0
-        while not self._stop.is_set():
-            plan = hop_plan(self.extras)
-            freq, rate, what = plan[index % len(plan)]
-            index += 1
-            # A single hop just stays put: run it in long chunks.
-            dwell = self.dwell_s if len(plan) > 1 else max(self.dwell_s, 300)
-            self.on_hop(freq, rate, dwell, what)
-            busy = self._run_hop(freq, rate, dwell)
-            if busy:
-                self.on_error(f"RTL-SDR busy ({busy}); retrying in {BUSY_RETRY_S} s")
-                if self._stop.wait(BUSY_RETRY_S):
-                    break
+        try:
+            while not self._stop.is_set():
+                if sdr is None:
+                    try:
+                        sdr = self._open_sdr()
+                    except Exception as exc:
+                        self.on_error(f"RTL-SDR busy ({exc}); retrying in {BUSY_RETRY_S} s")
+                        self._stop.wait(BUSY_RETRY_S)
+                        continue
+                    self._rate = None
+                plan = hop_plan(self.extras, self.scan)
+                hop = plan[index % len(plan)]
+                index += 1
+                freq, rate, what = hop
+                if len(plan) == 1:
+                    dwell = max(self.dwell_s, 300)  # a single hop just stays put
+                else:
+                    dwell = SCAN_DWELL_S if is_scan_hop(hop) else self.dwell_s
+                self.on_hop(freq, rate, dwell, what)
+                try:
+                    self._run_hop(sdr, freq, rate, dwell)
+                except Exception as exc:
+                    try:
+                        sdr.close()
+                    except Exception:
+                        pass
+                    sdr = None
+                    self.on_error(f"RTL-SDR dropped out ({exc}); retrying in {BUSY_RETRY_S} s")
+                    self._stop.wait(BUSY_RETRY_S)
+        finally:
+            if sdr is not None:
+                sdr.close()
 
-    def _run_hop(self, freq, rate, dwell):
-        """Runs rtl_433 for one hop. Returns an error string if the dongle
-        couldn't be opened, else ""."""
-        cmd = rtl_433_command(self.exe, freq, rate, dwell, self.gain_db)
+    def _start_decoder(self, freq, rate):
+        if not self.exe:
+            return None
         try:
             # UTF-8 explicitly: Windows would otherwise decode with the ANSI
             # code page. No console window for it there either.
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-                                    encoding="utf-8", errors="replace",
+            proc = subprocess.Popen(rtl_433_command(self.exe, freq, rate), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    encoding="utf-8", errors="replace", bufsize=1,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
             self.on_error(f"couldn't start rtl_433: {exc}")
-            self._stop.wait(BUSY_RETRY_S)
-            return ""
+            return None
         with self._lock:
             self._proc = proc
-        stderr_lines = []
-        drain = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
-        drain.start()
-        decoded = False
+        return proc
+
+    def _read_decodes(self, proc, freq, rate):
         for line in proc.stdout:
             line = line.strip()
             if not line.startswith("{"):
@@ -234,28 +464,96 @@ class Rtl433Worker(threading.Thread):
                 continue
             if not isinstance(event, dict) or "model" not in event:
                 continue
-            decoded = True
+            now = time.time()
             event["hop_hz"] = freq
-            event.setdefault("time", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"))
+            # Fed from a pipe, rtl_433's own clock is the sample position.
+            event["time"] = _iso(now)
+            mhz = event.get("freq")
+            if not isinstance(mhz, (int, float)) or abs(mhz * 1e6 - freq) > rate / 2:
+                event.pop("freq", None)
+                mhz = None
             fix = getattr(self.gps_state, "fix", None)
             if fix:
                 event["lat"], event["lon"] = fix
+            with self._lock:
+                self._decodes.append((now, mhz))
             self.on_event(event)
+
+    def _run_hop(self, sdr, freq, rate, dwell):
+        from .rtlsdr import cu8_to_iq
+
+        if rate != self._rate:
+            sdr.configure(freq, rate, self.gain_db)
+            self._rate = rate
+        else:
+            sdr.tune(freq)
+        sdr.read_bytes(self.SETTLE_SAMPLES)
+        detector = BurstDetector(freq, rate)
+        # With the 33 cm scan on, neighbouring hops overlap: a burst cut off
+        # at the edge of this view is seen whole by the next one.
+        overlapped = self.scan and BAND_33CM[0] <= freq <= BAND_33CM[1]
+
+        def keep(burst):
+            return not (overlapped and burst["clipped"])
+
+        proc = self._start_decoder(freq, rate)
+        reader = None
+        if proc is not None:
+            reader = threading.Thread(target=self._read_decodes, args=(proc, freq, rate), daemon=True)
+            reader.start()
+        end = time.monotonic() + dwell
         try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        drain.join(timeout=1)
+            while not self._stop.is_set() and time.monotonic() < end:
+                data = sdr.read_bytes(self.CHUNK_SAMPLES)
+                if proc is not None:
+                    try:
+                        proc.stdin.buffer.write(data)
+                    except (OSError, ValueError):
+                        proc = None  # rtl_433 died; keep detecting
+                bursts = [b for b in detector.feed(cu8_to_iq(data), time.time()) if keep(b)]
+                with self._lock:
+                    self._pending += bursts
+                self._flush(time.time() - self.HOLD_S)
+        finally:
+            with self._lock:
+                self._pending += [b for b in detector.finish() if keep(b)]
+                running = self._proc
+            if running is not None:
+                try:
+                    running.stdin.close()
+                except (OSError, ValueError):
+                    pass
+                try:
+                    running.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    running.kill()
+                if reader is not None:
+                    reader.join(timeout=2)
+                with self._lock:
+                    self._proc = None
+            self._flush(None)
+
+    def _flush(self, before):
+        """Report pending bursts that ended before `before` (all if None),
+        dropping the ones a decode accounts for."""
         with self._lock:
-            self._proc = None
-        if self._stop.is_set() or decoded:
-            return ""
-        err = "".join(stderr_lines)
-        if "usb_claim_interface" in err or "Unable to open" in err or "Failed to open" in err:
-            return "usb_claim_interface" if "usb_claim" in err else "can't open the device"
-        if proc.returncode not in (0, None) and not stderr_lines:
-            self.on_error(f"rtl_433 exited with code {proc.returncode}")
-        return ""
+            ready = [b for b in self._pending if before is None or b["end_ts"] < before]
+            if not ready:
+                return
+            self._pending = [b for b in self._pending if b not in ready]
+            cutoff = time.time() - 10
+            self._decodes = [d for d in self._decodes if d[0] >= cutoff]
+            decodes = list(self._decodes)
+        fix = getattr(self.gps_state, "fix", None)
+        for burst in ready:
+            claimed = any(burst["start_ts"] - 1.0 <= t <= burst["end_ts"] + self.HOLD_S
+                          and (mhz is None or abs(mhz - burst["freq_mhz"]) <= self.CLAIM_MHZ)
+                          for t, mhz in decodes)
+            if claimed:
+                continue
+            if fix:
+                burst["lat"], burst["lon"] = fix
+            self.on_signal(burst)
 
 
 class SensorLog:
@@ -343,5 +641,62 @@ class SensorLog:
                     writer.writerow(row)
             tmp.replace(self.csv_path)
             self._dirty = False
+        except OSError:
+            pass
+
+
+SIGNAL_FIELDS = ["time", "freq_mhz", "bandwidth_khz", "power_db", "snr_db", "duration_ms", "hop_mhz", "lat", "lon"]
+
+
+def signal_key(burst, grid_mhz=0.025):
+    """Bursts within the same 25 kHz slot share a table row."""
+    return f"signal|{round(burst['freq_mhz'] / grid_mhz) * grid_mhz:.3f}"
+
+
+class SignalLog:
+    """Undecoded bursts: appends every one to rf_signals.csv and keeps one
+    row per frequency slot for this session, shaped like a SensorLog row
+    (category "Signal") so the Sensors table can show it alongside the
+    decoded devices."""
+
+    def __init__(self, csv_path=RF_SIGNALS_CSV_PATH):
+        self.csv_path = csv_path
+        self.rows = {}
+
+    def add(self, burst):
+        """Record one burst; returns (row, is_new)."""
+        key = signal_key(burst)
+        row = self.rows.get(key)
+        is_new = row is None
+        if is_new:
+            row = {f: "" for f in CSV_FIELDS}
+            row.update(key=key, category="Signal", model="Undecoded signal", first_seen=burst["time"], count="0")
+            self.rows[key] = row
+        row["last_seen"] = burst["time"]
+        row["count"] = str(int(row["count"]) + 1)
+        row["freq_mhz"] = f"{burst['freq_mhz']:.3f}"
+        row["last_rssi"] = f"{burst['power_db']:.1f}"
+        row["last_snr"] = f"{burst['snr_db']:.1f}"
+        best = row.get("best_rssi")
+        if best in ("", None) or burst["power_db"] > float(best):
+            row["best_rssi"] = f"{burst['power_db']:.1f}"
+            if burst.get("lat") is not None:
+                row["lat"], row["lon"] = f"{burst['lat']:.6f}", f"{burst['lon']:.6f}"
+        edge = " (at edge of view)" if burst.get("clipped") else ""
+        row["readings"] = f"{burst['bandwidth_khz']:.0f} kHz wide{edge} · {burst['duration_ms']} ms · not decoded"
+        row["last_json"] = json.dumps({k: v for k, v in burst.items() if not k.endswith("_ts") and k != "clipped"},
+                                      separators=(",", ":"))
+        self._append(burst)
+        return row, is_new
+
+    def _append(self, burst):
+        try:
+            self.csv_path.parent.mkdir(parents=True, exist_ok=True)
+            new_file = not self.csv_path.exists()
+            with self.csv_path.open("a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=SIGNAL_FIELDS, extrasaction="ignore")
+                if new_file:
+                    writer.writeheader()
+                writer.writerow({**burst, "hop_mhz": f"{burst.get('hop_hz', 0) / 1e6:.3f}"})
         except OSError:
             pass

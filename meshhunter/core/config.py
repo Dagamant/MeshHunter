@@ -31,10 +31,12 @@ SNIFFER_DEFAULTS = {
     "sniffer_radio_overrides": {},
     # RF band: "waterfall" (spectrum) or "sensors" (the RTL-SDR runs
     # rtl_433 instead, see core/rf_sensors.py); extra bands to hop in
-    # sensors mode ("315", "345", "433"), seconds per hop, and an
-    # rtl_433 executable path when it isn't on PATH.
+    # sensors mode ("315", "345", "433"), whether to also sweep the rest
+    # of 902-928 MHz for signals rtl_433 can't decode, seconds per hop,
+    # and an rtl_433 executable path when it isn't on PATH.
     "rf_mode": "waterfall",
     "rf_sensor_extras": [],
+    "rf_scan_band": True,
     "rf_sensor_dwell_s": 20,
     "rtl_433_path": "",
 }
@@ -62,6 +64,7 @@ def _sniffer_config(data):
         out["rf_mode"] = "waterfall"
     out["rf_sensor_extras"] = [str(x) for x in out["rf_sensor_extras"] if str(x) in ("315", "345", "433")]
     out["rf_sensor_dwell_s"] = max(5, out["rf_sensor_dwell_s"])
+    out["rf_scan_band"] = bool(out["rf_scan_band"])
     return out
 
 # LoRa HAT (SX1262 + RTL-SDR) settings. Kept separate from the companion

@@ -102,16 +102,27 @@ class RtlSdr:
         self._lib.rtlsdr_get_tuner_gains(self._dev, gains)
         return min(gains, key=lambda g: abs(g - gain_db * 10))
 
-    def read_iq(self, num_samples):
-        """num_samples complex64 samples, DC-centred and scaled to +-1."""
+    def read_bytes(self, num_samples):
+        """num_samples raw interleaved unsigned 8-bit I/Q pairs (rtl_433's
+        "cu8" format), as bytes."""
         buf = (ctypes.c_uint8 * (num_samples * 2))()
         n_read = ctypes.c_int()
         rc = self._lib.rtlsdr_read_sync(self._dev, buf, len(buf), ctypes.byref(n_read))
         if rc != 0:
             raise RtlSdrError(f"rtlsdr_read_sync failed ({rc})")
-        raw = np.frombuffer(buf, dtype=np.uint8, count=n_read.value - (n_read.value % 2)).astype(np.float32)
-        raw = (raw - 127.5) / 127.5
-        return raw[0::2] + 1j * raw[1::2]
+        n = n_read.value - (n_read.value % 2)
+        return bytes(buf)[:n]
+
+    def read_iq(self, num_samples):
+        """num_samples complex64 samples, DC-centred and scaled to +-1."""
+        return cu8_to_iq(self.read_bytes(num_samples))
+
+
+def cu8_to_iq(data):
+    """Raw cu8 bytes -> complex samples scaled to +-1."""
+    raw = np.frombuffer(data, dtype=np.uint8).astype(np.float32)
+    raw = (raw - 127.5) / 127.5
+    return raw[0::2] + 1j * raw[1::2]
 
 
 class WaterfallWorker(threading.Thread):

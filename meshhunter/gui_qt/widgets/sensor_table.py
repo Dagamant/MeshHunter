@@ -1,5 +1,7 @@
 """The RF band's Sensors view: one row per device rtl_433 has decoded (see
-core/rf_sensors.py), newest first, with its latest readings."""
+core/rf_sensors.py), newest first, with its latest readings -- plus one
+row per frequency where something was heard that nothing decoded
+(category "Signal", see rf_sensors.SignalLog)."""
 
 import calendar
 import json
@@ -19,7 +21,7 @@ WIDTHS = {COL_TYPE: 76, COL_MODEL: 190, COL_ID: 110, COL_RSSI: 54, COL_SNR: 46, 
 
 CATEGORY_COLORS = {
     "Meter": "#ffb347", "Weather": "#5ec8ff", "TPMS": "#ff7878", "Security": "#ff8fd0",
-    "Doorbell": "#c79bff", "Remote": "#ffe14d", "Leak": "#4fd1c5", "Other": DIM,
+    "Doorbell": "#c79bff", "Remote": "#ffe14d", "Leak": "#4fd1c5", "Signal": "#9aa4b2", "Other": DIM,
 }
 FLASH_S = 1.5
 
@@ -130,6 +132,10 @@ class SensorModel(QAbstractTableModel):
             except ValueError:
                 raw = row.get("last_json", "")
             where = f"\nbest signal at {row['lat']}, {row['lon']}" if row.get("lat") else ""
+            if row.get("category") == "Signal":
+                return (f"Something transmitted at {row.get('freq_mhz')} MHz that rtl_433 didn't decode "
+                        f"(LoRa / Meshtastic, a frequency-hopping meter, or an unsupported device)."
+                        f"\nfirst heard {row.get('first_seen')} UTC{where}\n\nlast burst:\n{raw}")
             return (f"{row.get('model')}  id {row.get('id')}\nfirst heard {row.get('first_seen')} UTC"
                     f"{where}\n\n{raw}")
         return None
@@ -212,7 +218,12 @@ class SensorTable(QStackedWidget):
         self.setCurrentWidget(self.view)
 
     def device_count(self):
-        return len(self.model.rows)
+        """Decoded devices (not undecoded signals)."""
+        return sum(1 for r in self.model.rows if r.get("category") != "Signal")
+
+    def signal_count(self):
+        """Frequencies with undecoded signals."""
+        return sum(1 for r in self.model.rows if r.get("category") == "Signal")
 
     def clear(self):
         self.model.clear()

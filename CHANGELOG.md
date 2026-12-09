@@ -16,6 +16,20 @@ CardputerZero port and the Python package share one version number.
   ignore it. In the TUI/headless mode a new sniffer joins a running "All LoRa
   sniffers" set by itself, and an unplugged device reconnects when it's back.
 
+- RTL-SDR Sensors mode now lists signals it can't decode. Anything that rises
+  above the noise floor and isn't decoded by rtl_433 (LoRa / Meshtastic,
+  frequency-hopping meters, unsupported gadgets) gets a "Signal" row with its
+  frequency, bandwidth, power, SNR and duration, a log line the first time a
+  frequency is heard, and a line in `rf_signals.csv`. This works without
+  rtl_433 installed, too.
+- Sensors mode also sweeps the rest of 902–928 MHz in short scan hops
+  (Bands ▾ → Scan all of 902–928 MHz, on by default). The decode hops only
+  covered about 911–918 MHz, so most of the band was never listened to.
+
+### Changed
+- Sensors mode reads the RTL-SDR itself and pipes the samples to rtl_433
+  (`rtl_433 -r cu8:-`) instead of letting rtl_433 open the dongle.
+
 ### Fixed
 - An unplugged GPS receiver no longer leaves its reader spinning on failed
   reads; it reconnects when plugged back in.
