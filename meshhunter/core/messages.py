@@ -110,13 +110,6 @@ def meshcore_message(d, source, rssi=None, snr=None, profile=None, raw=None):
             m["kind"] = "encrypted"
             m["channel"] = d.get("chan_name") or f"hash {d.get('chan_hash', '?')}"
             m["text"] = "Group message (no key for this channel)"
-            # The raw encrypted group payload, kept so "Find channels" can
-            # dictionary-attack it (core/channel_crack.py). From the sniffer
-            # decoder (grp_cipher) or a companion RX log (pkt_payload bytes).
-            cipher = d.get("grp_cipher")
-            if cipher is None and isinstance(d.get("pkt_payload"), (bytes, bytearray)):
-                cipher = bytes(d["pkt_payload"]).hex()
-            m["grp_cipher"] = cipher
     elif ptype == "TEXT_MSG":
         m["kind"] = "encrypted"
         m["sender"] = d.get("src_hash", "")

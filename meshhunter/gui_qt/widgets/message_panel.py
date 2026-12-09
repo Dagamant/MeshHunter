@@ -389,9 +389,6 @@ class MessageView(QTableView):
 
 
 class MessagePanel(QWidget):
-    # Emitted with a list of "#name" strings the user chose to subscribe to
-    # after a "Find channels" dictionary attack; the window saves them.
-    channels_found = Signal(list)
     # The selected row's message dict (None when nothing is selected), and
     # the same row again when it folds in another relayed copy.
     message_selected = Signal(object)
@@ -402,7 +399,6 @@ class MessagePanel(QWidget):
         self.setObjectName("messagePanel")
         self._mono = pick_mono_font()
         self._compact = compact
-        self._subscribed_entries = []
         self._paused = False
         self._pending = []
         layout = QVBoxLayout(self)
@@ -450,8 +446,7 @@ class MessagePanel(QWidget):
         lbl.setStyleSheet(f"font-family: '{sans}'; font-size: 11px; color: {TXT};")
         row.addWidget(lbl)
 
-        for text, slot, attr in (("Find channels", self._find_channels, "find_button"),
-                                 ("Pause", self.toggle_pause, "pause_button"),
+        for text, slot, attr in (("Pause", self.toggle_pause, "pause_button"),
                                  ("Clear", self.clear, "clear_button")):
             btn = make_button(text, variant="secondary", height=26)
             btn.setFixedHeight(26)
@@ -459,10 +454,9 @@ class MessagePanel(QWidget):
             btn.clicked.connect(slot)
             setattr(self, attr, btn)
             row.addWidget(btn)
-        self.find_button.setToolTip("Try to recover unknown #hashtag channels from captured traffic")
         self.pause_button.setToolTip("Freeze the list; new messages are kept and added on Resume")
 
-        # Small window: Find channels / Pause / Clear move into a "⋯" menu.
+        # Small window: Pause / Clear move into a "⋯" menu.
         self.more_button = QToolButton()
         self.more_button.setObjectName("sentButton")
         self.more_button.setText("⋯")
@@ -470,7 +464,6 @@ class MessagePanel(QWidget):
         self.more_button.setCursor(Qt.PointingHandCursor)
         self.more_button.setPopupMode(QToolButton.InstantPopup)
         more = QMenu(self.more_button)
-        more.addAction("Find channels…", self._find_channels)
         self.pause_action = more.addAction("Pause", self.toggle_pause)
         more.addAction("Clear", self.clear)
         self.more_button.setMenu(more)
@@ -507,7 +500,7 @@ class MessagePanel(QWidget):
         if self._compact:
             return
         self._header.setFixedHeight(36 if small else 40)
-        for btn in (self.find_button, self.pause_button, self.clear_button):
+        for btn in (self.pause_button, self.clear_button):
             btn.setVisible(not small)
         self.more_button.setVisible(small)
         self.filter_edit.setFixedWidth(150 if small else 200)
@@ -550,10 +543,6 @@ class MessagePanel(QWidget):
         lbl = QLabel("Text only")
         lbl.setStyleSheet(f"font-family: '{self._mono}'; font-size: 11px; color: {TXT};")
         row.addWidget(lbl)
-        find_btn = make_button("Find channels", variant="secondary", height=26)
-        find_btn.setToolTip("Try to recover unknown #hashtag channels from captured traffic")
-        find_btn.clicked.connect(self._find_channels)
-        row.addWidget(find_btn)
         clear_btn = make_button("Clear", variant="secondary", height=26)
         clear_btn.clicked.connect(self.clear)
         row.addWidget(clear_btn)
@@ -754,10 +743,8 @@ class MessagePanel(QWidget):
 
     def set_subscribed(self, entries):
         """The channel subscription entries ({"name", "key"?, "enabled"}),
-        for the channel filter and for excluding already-known channels from
-        "Find channels"."""
-        self._subscribed_entries = [dict(e) for e in entries]
-        self._subscribed = [e["name"] for e in self._subscribed_entries if e.get("enabled", True)]
+        for the channel filter."""
+        self._subscribed = [e["name"] for e in entries if e.get("enabled", True)]
         self._refresh_channels()
 
     def _refresh_channels(self):
@@ -774,42 +761,15 @@ class MessagePanel(QWidget):
         if idx < 0 and current is not None:
             self._apply_filter()
 
-    def _find_channels(self):
-        chosen = self.crack_channels(self._subscribed_entries, parent=self)
-        if chosen:
-            self.channels_found.emit(chosen)
-
-    def crack_channels(self, entries, parent=None):
-        """Try to recover unknown #hashtag channels from the captured
-        traffic (skipping those in `entries`); shows the results dialog and
-        returns the names the user picked."""
-        from ...core import channel_crack as cc
-        from ...core.channels import subscribed_channels
-        from .crack_dialog import CrackResultsDialog
-
-        rows = self.model.rows
-        payloads = cc.captured_payloads(rows)
-        known = {c["hash"] for c in subscribed_channels({"meshcore_channels": entries})}
-        names = cc.candidate_names(extra=cc.words_from_messages(rows))
-        results = cc.crack(payloads, names, known_hashes=known)
-        dialog = CrackResultsDialog(results, len(payloads), parent or self)
-        if dialog.exec() and results:
-            return dialog.chosen_names()
-        return []
-
     def channel_stats(self):
-        """({channel name lowercased: message count}, number of distinct
-        unknown channel hashes) over this session's rows."""
-        counts, unknown = {}, set()
+        """{channel name lowercased: message count} over this session's
+        rows (unknown "hash xx" channels are skipped)."""
+        counts = {}
         for m in self.model.rows:
             name = channel_text(m)
-            if not name:
-                continue
-            if name.startswith("hash "):
-                unknown.add(name)
-            else:
+            if name and not name.startswith("hash "):
                 counts[name.lower()] = counts.get(name.lower(), 0) + 1
-        return counts, len(unknown)
+        return counts
 
     def clear(self):
         self.model.clear()

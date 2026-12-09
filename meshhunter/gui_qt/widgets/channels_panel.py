@@ -21,7 +21,7 @@ from ..theme import (
     TXT,
 )
 from .common import make_button
-from .settings_common import CheckMark, SettingsPage, caption, close_button, hint, label, link, mono_style
+from .settings_common import CheckMark, SettingsPage, caption, close_button, label, link, mono_style
 
 
 def masked_key(key):
@@ -92,13 +92,10 @@ class ChannelsPanel(SettingsPage):
                    "Public is always on.")
     COLUMNS = 3
 
-    def __init__(self, config, counts=None, unknown_hashes=0, find_channels=None, parent=None):
-        """counts: {channel name lowercased: messages this session};
-        find_channels(entries) -> [names] runs "Find channels" over the
-        captured traffic (None hides the link)."""
+    def __init__(self, config, counts=None, parent=None):
+        """counts: {channel name lowercased: messages this session}."""
         super().__init__(parent)
         self._counts = counts or {}
-        self._find_channels = find_channels
         self._entries = []
 
         add_row = QHBoxLayout()
@@ -146,16 +143,6 @@ class ChannelsPanel(SettingsPage):
         self.private_list.setContentsMargins(0, 0, 0, 0)
         self.private_list.setSpacing(6)
         self.body.addWidget(self.private_holder)
-
-        if find_channels is not None:
-            foot = QHBoxLayout()
-            foot.setSpacing(6)
-            text = (f"Found {unknown_hashes} unknown channel hash{'es' if unknown_hashes != 1 else ''} in traffic."
-                    if unknown_hashes else "Recover #hashtag channels from captured traffic.")
-            foot.addWidget(hint(text, wrap=False))
-            foot.addWidget(link("Find channels…", self._run_find))
-            foot.addStretch(1)
-            self.body.addLayout(foot)
 
         self.set_values(config)
 
@@ -222,12 +209,6 @@ class ChannelsPanel(SettingsPage):
 
     def _add_defaults(self):
         self.add_names([e["name"] for e in default_channel_entries()])
-
-    def _run_find(self):
-        names = self._find_channels(self.values()["meshcore_channels"]) or []
-        added = self.add_names(names)
-        if names and not added:
-            self._show_error("Those channels are already listed.")
 
     # ---- values -----------------------------------------------------------------
 

@@ -422,24 +422,6 @@ without forgetting it. They're stored in `config.json` as
 `[{"name": "#hamradio"}, {"name": "Club", "key": "00112233445566778899aabbccddeeff"}]`.
 Private Meshtastic channel keys go in `sniffer_meshtastic_channels`.
 
-### Finding channels you don't have a key for
-
-A `#hashtag` channel's key is derived from its name alone, so a channel you
-have no key for can still be recovered if you can guess the name. **Find
-channels** (button in the Messages panel; `f` in the TUI messages view) runs
-a dictionary attack: it takes every encrypted group packet you've captured
-(the live session plus the on-disk sniffer log), derives a key for each
-candidate name, and keeps only the names whose key passes a packet's
-built-in MAC check, so a hit is the real channel, not a hash collision.
-Recovered channels can be subscribed to in one click.
-
-It only works for `#hashtag` channels: a private channel with a random key
-has nothing to guess, so it stays unreadable. The candidate list is common
-public-channel names plus US regions, widened with words seen in chat you
-can already read. Add your own likely names (town, club, callsign area) to
-`channel_wordlist.txt` in the data directory, one per line, to widen the
-search.
-
 ## Configuration
 
 Settings live in `config.json` in the app's per-OS user config directory:
@@ -503,7 +485,6 @@ checkout share it.
 | `lora_packets.csv` | Every packet the LoRa HAT heard, with your GPS position | LoRa HAT |
 | `rf_sensors.csv`, `rf_sensors.jsonl` | One row per RF sensor device, and every raw rtl_433 decode | RF sensors |
 | `logs/` | The serial terminal log, one file per connection | All |
-| `channel_wordlist.txt` | Your extra names for [Find channels](#finding-channels-you-dont-have-a-key-for) (you create it) | You |
 
 The CardputerZero port writes the same node CSVs, but to `~/MeshHunter/` on
 the device.

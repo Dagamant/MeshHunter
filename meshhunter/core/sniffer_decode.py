@@ -145,9 +145,8 @@ def _decode_mc_grp_txt(payload, channels, d):
     if found:
         d.update(found)
     else:
-        # Keep the encrypted group payload (hash + MAC + ciphertext) so a
-        # later dictionary attack (core/channel_crack.py) can try candidate
-        # channel names against this exact packet without re-reading the log.
+        # Keep the encrypted group payload (hash + MAC + ciphertext); its
+        # length feeds the message's payload size.
         d["grp_cipher"] = payload.hex()
 
 

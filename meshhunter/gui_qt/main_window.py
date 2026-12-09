@@ -420,7 +420,6 @@ class MainWindow(QMainWindow):
         self.bridge.sniffer_stat.connect(self.waterfall_panel.add_stat)
         self.bridge.sniffer_stat.connect(self._on_sniffer_stat)
         self.bridge.message.connect(self.message_panel.add_message)
-        self.message_panel.channels_found.connect(self._add_found_channels)
         self._update_channel_filter()
         self.bridge.sniffer_radios.connect(self.waterfall_panel.set_radios)
         self.waterfall_panel.log.connect(self._log_line)
@@ -462,7 +461,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _open_settings_dialog(self):
-        counts, unknown = self.message_panel.channel_stats()
+        counts = self.message_panel.channel_stats()
         dialog = SettingsDialog(
             self.config_data,
             list_serial_ports(),
@@ -470,8 +469,6 @@ class MainWindow(QMainWindow):
             self.ingest_configured,
             parent=self,
             channel_counts=counts,
-            unknown_hashes=unknown,
-            find_channels=lambda entries: self.message_panel.crack_channels(entries, parent=dialog),
             sent={"wdgwars": self.wdgwars_sent_total, "ingest": self.ingest_sent_total},
         )
         size = self._settings_dialog_size()
@@ -486,20 +483,6 @@ class MainWindow(QMainWindow):
 
     def _update_channel_filter(self):
         self.message_panel.set_subscribed(self.config_data.get("meshcore_channels") or [])
-
-    def _add_found_channels(self, names):
-        """Subscribe to channels recovered by "Find channels" (names derive
-        their own key), skipping any already listed, then save and apply."""
-        from ..core.channels import clean_entries
-
-        entries = list(self.config_data.get("meshcore_channels") or [])
-        have = {e["name"].lower() for e in entries}
-        added = [n for n in names if n.lower() not in have and n.lower() != "public"]
-        if not added:
-            return
-        entries += [{"name": n, "enabled": True} for n in added]
-        self._apply_settings({**self.config_data, "meshcore_channels": clean_entries(entries)})
-        self._log_line(f"Subscribed to {len(added)} recovered channel(s): {', '.join(added)}")
 
     def _apply_settings(self, new_config):
         gps_port_before = self.config_data.get("gps_port", "")

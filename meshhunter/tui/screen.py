@@ -296,31 +296,6 @@ class Screen:
         mesh = MESH_FILTERS[self.msg_mesh]
         return [m for m in self.c.messages.rows if matches(m, mesh, self.msg_text_only, self.msg_channel)]
 
-    def _find_channels(self):
-        """Dictionary-attack unknown #hashtag channels from captured traffic
-        and auto-subscribe to any recovered, confirming via each packet's
-        MAC (see core/channel_crack.py)."""
-        from ..core import channel_crack as cc
-        from ..core.channels import clean_entries, subscribed_channels
-
-        rows = self.c.messages.rows
-        payloads = cc.captured_payloads(rows)
-        if not payloads:
-            self.say("No captured group packets to search")
-            return
-        known = {ch["hash"] for ch in subscribed_channels(self.c.config)}
-        names = cc.candidate_names(extra=cc.words_from_messages(rows))
-        results = cc.crack(payloads, names, known_hashes=known)
-        if not results:
-            self.say(f"No new channels found in {len(payloads)} packets (try more names)")
-            return
-        entries = list(self.c.config.get("meshcore_channels") or [])
-        have = {e["name"].lower() for e in entries}
-        new = [r["name"] for r in results if r["name"].lower() not in have]
-        entries += [{"name": n, "enabled": True} for n in new]
-        self.c.apply_settings({**self.c.config, "meshcore_channels": clean_entries(entries)})
-        self.say(f"Found & subscribed: {', '.join(r['name'] for r in results)}")
-
     def _cycle_channel(self, step):
         subscribed = [e["name"] for e in self.c.config.get("meshcore_channels") or [] if e.get("enabled", True)]
         options = [None, "DM", *channel_choices(self.c.messages.rows, subscribed)]
@@ -338,8 +313,6 @@ class Screen:
             self.msg_mesh = (self.msg_mesh + 1) % len(MESH_FILTERS)
         elif key in ("n", "N"):
             self._cycle_channel(1 if key == "n" else -1)
-        elif key in ("f", "F"):
-            self._find_channels()
         elif key == "C":
             self.c.messages.clear()
             self.msg_selected = None
@@ -628,7 +601,7 @@ class Screen:
             keys = [("c", "disconnect" if (self.c.busy or self.c.retrying) else "connect"),
                     ("d", "device"), ("s", "settings"), ("1-3", "view")]
             if self.view == 1:
-                keys += [("t", "text only"), ("m", "mesh"), ("n", "channel"), ("f", "find"), ("↑↓", "select")]
+                keys += [("t", "text only"), ("m", "mesh"), ("n", "channel"), ("↑↓", "select")]
             elif self.view == 0:
                 keys += [("PgUp/PgDn", "scroll")]
             if self.c.connected and not self.c.is_sniffer:
@@ -869,7 +842,6 @@ class Screen:
             ("Home / End", "oldest / follow newest"),
             ("t / m", "Messages: text only / cycle mesh filter"),
             ("n / N", "Messages: cycle channel filter (settings: channels)"),
-            ("f", "Messages: find unknown #hashtag channels in captured traffic"),
             ("C", "clear the current view (Log or Messages)"),
             ("q", "quit"),
         ]
