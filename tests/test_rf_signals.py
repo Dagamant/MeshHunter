@@ -3,6 +3,8 @@ rtl_433 worker fed from a stand-in dongle. numpy is a GUI-only dependency,
 so these skip on terminal-only installs."""
 
 import csv
+import json
+import os
 import sys
 import textwrap
 
@@ -138,12 +140,47 @@ def test_signal_log_spots_hopping(tmp_path):
     assert lone["hop_slots"] == 1
 
 
-def test_signal_log_keeps_an_older_files_columns(tmp_path):
+def test_signal_log_sets_an_older_layout_aside(tmp_path):
     path = tmp_path / "sig.csv"
     path.write_text("time,freq_mhz\n2026-01-01T00:00:00,900.000\n", encoding="utf-8")
-    R.SignalLog(path).add(_burst(906.875, 1.0))
-    lines = path.read_text(encoding="utf-8").splitlines()
-    assert lines[0] == "time,freq_mhz" and lines[-1] == "2026-12-09T01:00:00,906.875"
+    R.SignalLog(path).add(_burst(906.875, 1.0, capture="/x/a.cu8"))
+    rows = list(csv.DictReader(path.open(encoding="utf-8")))
+    assert list(rows[0]) == R.SIGNAL_FIELDS and rows[0]["capture"] == "/x/a.cu8"
+    old = [p for p in tmp_path.iterdir() if p.name.startswith("sig-")]
+    assert len(old) == 1 and "900.000" in old[0].read_text(encoding="utf-8")
+
+
+def test_capture_store_writes_cu8_and_sigmf(tmp_path):
+    store = R.CaptureStore(tmp_path, per_slot=2)
+    burst = _burst(906.875, 1_765_244_100.25, power_db=-30.0)
+    data = bytes(range(256)) * 10
+    path = store.save(burst, data, 906_042_000, 2_400_000, 1_765_244_100.2)
+    assert path.read_bytes() == data and path.name.endswith("_906.042M_2400k.cu8")
+    assert "sig906.875" in path.name
+    meta = json.loads(path.with_suffix(".sigmf-meta").read_text(encoding="utf-8"))
+    assert meta["global"]["core:datatype"] == "cu8" and meta["global"]["core:dataset"] == path.name
+    assert meta["captures"][0]["core:frequency"] == 906_042_000
+    ann = meta["annotations"][0]
+    assert ann["core:sample_start"] == 120_000  # 50 ms in
+    assert ann["core:freq_lower_edge"] == pytest.approx(906.875e6 - 122_500)
+    assert "Meshtastic LongFast" in ann["core:label"]
+    # Per-slot cap: two per 25 kHz slot, then nothing.
+    assert store.save(burst, data, 906_042_000, 2_400_000, 1_765_244_101.0) is not None
+    assert not store.wants(burst) and store.save(burst, data, 906_042_000, 2_400_000, 1.0) is None
+    assert store.wants(_burst(915.0, 1.0))
+
+
+def test_capture_store_caps_disk_use(tmp_path):
+    store = R.CaptureStore(tmp_path, max_bytes=25_000, per_slot=99)
+    paths = []
+    for i in range(5):
+        paths.append(store.save(_burst(906.875 + i, 1_765_244_100.0 + i), bytes(10_000), 906e6, 2.4e6, 0.0))
+        os.utime(paths[-1], (i, i))  # make the age order explicit
+        store._prune()
+    left = sorted(p.name for p in tmp_path.glob("*.cu8"))
+    assert left == sorted(p.name for p in paths[-2:])
+    assert len(list(tmp_path.glob("*.sigmf-meta"))) == 2
+    assert R.CaptureStore(tmp_path, max_bytes=0).wants(_burst(906.875, 1.0)) is False
 
 
 class FakeSdr:
@@ -230,15 +267,28 @@ def test_worker_parses_rtl_433_output(tmp_path):
     assert sdr.closed
 
 
-def test_worker_without_rtl_433_still_reports_signals():
+def test_worker_without_rtl_433_still_reports_signals(tmp_path):
     errors, signals = [], []
     worker = R.Rtl433Worker(lambda e: None, lambda *a: None, errors.append, on_signal=signals.append, exe="",
-                            scan=False, sdr_factory=lambda: FakeSdr(burst=True))
+                            scan=False, sdr_factory=lambda: FakeSdr(burst=True),
+                            captures=R.CaptureStore(tmp_path))
     _one_hop(worker)
     assert errors == [R.INSTALL_HINT]
     assert len(signals) == 1
-    assert abs(signals[0]["freq_mhz"] - 912.9) < 0.01
-    assert signals[0]["hop_hz"] == 912_600_000
+    sig = signals[0]
+    assert abs(sig["freq_mhz"] - 912.9) < 0.01
+    assert sig["hop_hz"] == 912_600_000
+    assert "_raw" not in sig
+    # The raw capture holds the burst: detect it again from the file.
+    data = open(sig["capture"], "rb").read()
+    assert len(data) >= 2 * 2 * CHUNK
+    from meshhunter.core.rtlsdr import cu8_to_iq
+
+    iq = cu8_to_iq(data)
+    det = R.BurstDetector(912_600_000, RATE)
+    again = [b for k in range(0, len(iq), CHUNK) for b in det.feed(iq[k:k + CHUNK], 1.0 + k / RATE)]
+    again += det.finish()
+    assert any(abs(b["freq_mhz"] - 912.9) < 0.01 for b in again)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fake rtl_433 is a POSIX script")
@@ -253,10 +303,12 @@ def test_worker_drops_bursts_rtl_433_decoded(tmp_path):
     fake.chmod(0o755)
     events, signals = [], []
     worker = R.Rtl433Worker(events.append, lambda *a: None, lambda e: None, on_signal=signals.append,
-                            exe=str(fake), scan=False, sdr_factory=lambda: FakeSdr(burst=True))
+                            exe=str(fake), scan=False, sdr_factory=lambda: FakeSdr(burst=True),
+                            captures=R.CaptureStore(tmp_path / "caps"))
     _one_hop(worker)
     assert len(events) == 1 and events[0]["freq"] == 912.9
     assert signals == []
+    assert not list(tmp_path.glob("caps/*"))  # a decoded burst's raw samples aren't kept
 
 
 def test_worker_retries_when_the_dongle_is_busy(monkeypatch):

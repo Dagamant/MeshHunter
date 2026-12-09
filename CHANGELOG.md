@@ -31,6 +31,16 @@ CardputerZero port and the Python package share one version number.
   Wi-Fi HaLow and more), from their frequency, bandwidth, burst length, repeat
   interval, frequency hopping and spectrum shape. Hover a row for the reasons.
 
+- Sensors mode decodes more: rtl_433 runs with automatic level detection
+  (weaker signals) and the useful off-by-default decoders for each band,
+  picked by name from the installed build (EnOcean at 902.875 MHz; Honda /
+  Ford car keys and Nissan TPMS at 315 MHz; 2GIG key fobs at 345 MHz).
+- Signals that still can't be decoded have their raw samples saved for later
+  analysis: `.cu8` + SigMF metadata in `rf_captures/`, replayable with
+  `rtl_433 -A -r`, first three bursts per frequency, capped at
+  `rf_capture_max_mb` (500 MB). `rf_signals.csv` gets a `capture` column (an
+  older file is set aside).
+
 ### Changed
 - Sensors mode reads the RTL-SDR itself and pipes the samples to rtl_433
   (`rtl_433 -r cu8:-`) instead of letting rtl_433 open the dongle.

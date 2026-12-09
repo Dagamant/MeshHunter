@@ -1,4 +1,8 @@
 import csv
+import shutil
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
@@ -65,6 +69,59 @@ def test_rtl_433_command():
     cmd = R.rtl_433_command("/usr/bin/rtl_433", 915e6, 2.4e6)
     assert cmd[:7] == ["/usr/bin/rtl_433", "-r", "cu8:-", "-f", "915000000", "-s", "2400000"]
     assert "-T" not in cmd and "json" in cmd
+    assert "-R" not in cmd and "-Y" not in cmd  # without capabilities: rtl_433's defaults
+
+
+CAPS = {"autolevel": True, "decoders": {
+    64: ("Honda Car Key", True), 149: ("ERT Standard Consumption Message (SCM)", False),
+    198: ("EnOcean ERP1", True), 228: ("Neptune R900 flow meters", False),
+    248: ("Nissan TPMS", True), 300: ("Neptune R900 BCD flow meters", True), 301: ("Ford Car Key", True),
+}}
+
+
+def test_rtl_433_command_adds_band_decoders_to_the_defaults():
+    cmd = R.rtl_433_command("rtl_433", 915e6, 2.4e6, CAPS)
+    # -R -n first keeps the default set, then -R n adds n.
+    assert cmd[-6:] == ["-R", "-198", "-R", "198", "-Y", "autolevel"]
+    cmd = R.rtl_433_command("rtl_433", 315e6, 1.024e6, CAPS)
+    assert cmd[cmd.index("-R"):] == ["-R", "-64", "-R", "64", "-R", "248", "-R", "301", "-Y", "autolevel"]
+    # Off-by-default for a reason (duplicates R900): left off.
+    assert "300" not in R.rtl_433_command("rtl_433", 912.6e6, 2.4e6, CAPS)
+    assert "-R" not in R.rtl_433_command("rtl_433", 433.92e6, 1.024e6, CAPS)
+    assert R.band_of(906e6) == "33cm" and R.band_of(345e6) == "345" and R.band_of(100e6) == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake rtl_433 is a POSIX script")
+def test_rtl_433_capabilities_reads_help(tmp_path):
+    fake = tmp_path / "rtl_433"
+    fake.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import sys
+        if sys.argv[1:] == ["-R", "help"]:
+            print("\\t\\t= Supported device protocols =")
+            print("    [01]  Silvercrest Remote Control")
+            print("    [198]* EnOcean ERP1")
+            print("* Disabled by default, use -R n or a conf file to enable")
+        else:
+            sys.stderr.write("  [-Y autolevel] Set minlevel automatically\\n")
+        """))
+    fake.chmod(0o755)
+    caps = R.rtl_433_capabilities(str(fake))
+    assert caps == {"decoders": {1: ("Silvercrest Remote Control", False), 198: ("EnOcean ERP1", True)},
+                    "autolevel": True}
+    assert R.rtl_433_capabilities(str(tmp_path / "missing")) == {"decoders": {}, "autolevel": False}
+
+
+@pytest.mark.skipif(not shutil.which("rtl_433"), reason="rtl_433 not installed")
+def test_real_rtl_433_accepts_the_command():
+    exe = shutil.which("rtl_433")
+    caps = R.rtl_433_capabilities(exe)
+    assert caps["decoders"]
+    for freq, rate in [(915e6, 2.4e6), (315e6, 1.024e6)]:
+        cmd = R.rtl_433_command(exe, freq, rate, caps)
+        proc = subprocess.run(cmd, input=bytes(96_000), capture_output=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        assert b"invalid" not in proc.stderr and b"larger than" not in proc.stderr
 
 
 def test_sensor_log_add_save_load(tmp_path):

@@ -387,7 +387,7 @@ actually transmit, `rf_sensor_dwell_s` (default 20) seconds each:
 
 | Centre | What's decoded there |
 |---|---|
-| 912.6 MHz | Itron ERT electric/gas/water meters (SCM, SCM+, IDM), Neptune R900 water meters |
+| 912.6 MHz | Itron ERT electric/gas/water meters (SCM, SCM+, IDM, NetIDM), Neptune R900 water meters |
 | 915.0 MHz | US 915 MHz weather and home sensors: Ecowitt / Fine Offset / Ambient Weather, LaCrosse, F007TH, and others |
 | 916.6 MHz | Badger ORION water meters, Honeywell ActivLink doorbells |
 
@@ -403,9 +403,31 @@ these less well.
 - 345 MHz: Honeywell 5800 / 2Gig security sensors.
 - 433.92 MHz: AcuRite, Oregon Scientific, Bresser, LaCrosse 433, ThermoPro, and others.
 
-Some devices can't be decoded this way: Davis weather stations, Z-Wave,
-LoRaWAN, Meshtastic / MeshCore, and Sensus / Landis+Gyr smart meters. They
-show up as undecoded signals instead.
+### Decoders
+
+Every hop runs all of rtl_433's default decoders (about 220 of them,
+including all the meters and sensors above) with automatic level
+detection (`-Y autolevel`), which picks up weaker signals than the fixed
+default. It also turns on the off-by-default decoders that make sense for
+each band, picked by name from what your rtl_433 build has:
+
+- 902–928 MHz: EnOcean ERP1 (US EnOcean switches and sensors at 902.875 MHz;
+  off by default only because it needs a high sample rate, which Sensors
+  mode always uses).
+- 315 MHz: Honda and Ford car keys, Nissan TPMS.
+- 345 MHz: 2GIG KEY2E key fobs.
+
+The other off-by-default decoders stay off: rtl_433 disables them because
+they false-trigger or duplicate another decoder (Neptune R900 BCD repeats
+R900, Jeep TPMS repeats Citroen), and none of them is a 900 MHz device.
+rtlamr isn't needed: everything it decodes (ERT SCM / SCM+ / IDM / NetIDM,
+Neptune R900 and R900 BCD) is already in rtl_433.
+
+Some devices can't be decoded from an RTL-SDR this way: Davis weather
+stations, Z-Wave, LoRaWAN (encrypted), Meshtastic / MeshCore (MeshHunter
+decodes those with a LoRa sniffer or companion radio instead), and Sensus /
+Landis+Gyr / Itron OpenWay mesh smart meters. They show up as undecoded
+signals, with a guess at what they are and their raw samples saved.
 
 ### Undecoded signals
 
@@ -417,6 +439,18 @@ the same scale as rtl_433's RSSI), SNR, how many bursts and when. The first
 burst on each frequency is also written to the log. Steady carriers (the
 dongle's own spurs, an always-on transmitter) fade into the noise floor
 after a few seconds and aren't listed.
+
+Each undecoded signal's first three bursts (per 25 kHz slot, per session)
+are saved raw for later analysis in `rf_captures/` in the
+[data directory](#your-data): a `.cu8` file (the dongle's 8-bit I/Q, up to
+2 s, ~4.8 MB per second at 2.4 MS/s) and a SigMF `.sigmf-meta` with its
+frequency, time, location and where the burst sits in the file. The name
+carries the centre frequency and sample rate the way rtl_433 reads them, so
+`rtl_433 -A -r <file>` replays it through the pulse analyzer;
+inspectrum, Universal Radio Hacker and SigMF tools open it too. Captures
+use at most `rf_capture_max_mb` (default 500) MB, oldest deleted first;
+set it to 0 to turn them off. **Bands ▾ → Open raw captures** opens the
+folder, and hovering a Signal row shows its latest capture.
 
 Each Signal row also guesses what's transmitting (`core/signal_id.py`). It
 scores the slot's frequency, typical bandwidth and burst length, how often
@@ -501,7 +535,7 @@ Two power-user sections only appear once you've added their keys to
 Other keys are covered in their sections: `meshcore_channels`
 ([MeshCore channels](#meshcore-channels)), `sniffer_custom_profiles` and
 `sniffer_meshtastic_channels` ([LoRa sniffer](#lora-sniffer)),
-`rtl_433_path`, `rf_sensor_dwell_s` and `rf_scan_band` ([RF sensors](#rf-sensors-rtl-sdr--rtl_433)).
+`rtl_433_path`, `rf_sensor_dwell_s`, `rf_scan_band` and `rf_capture_max_mb` ([RF sensors](#rf-sensors-rtl-sdr--rtl_433)).
 
 ## Your data
 
@@ -519,7 +553,8 @@ checkout share it.
 | `sniffer_packets.jsonl` | Every sniffer packet, raw and decoded, for re-decoding later | Sniffer |
 | `lora_packets.csv` | Every packet the LoRa HAT heard, with your GPS position | LoRa HAT |
 | `rf_sensors.csv`, `rf_sensors.jsonl` | One row per RF sensor device, and every raw rtl_433 decode | RF sensors |
-| `rf_signals.csv` | Every burst Sensors mode heard but couldn't decode: frequency, bandwidth, power, duration | RF sensors |
+| `rf_signals.csv` | Every burst Sensors mode heard but couldn't decode: frequency, bandwidth, power, duration, best guess, raw capture | RF sensors |
+| `rf_captures/` | Raw I/Q (`.cu8` + SigMF `.sigmf-meta`) of undecoded bursts, capped at `rf_capture_max_mb` | RF sensors |
 | `logs/` | The serial terminal log, one file per connection | All |
 
 The CardputerZero port writes the same node CSVs, but to `~/MeshHunter/` on
