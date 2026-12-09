@@ -46,6 +46,8 @@ RF_SENSORS_RAW_PATH = DATA_DIR / "rf_sensors.jsonl"
 # Every burst Sensors mode saw that rtl_433 didn't decode (frequency,
 # bandwidth, power, duration). See core/rf_sensors.SignalLog.
 RF_SIGNALS_CSV_PATH = DATA_DIR / "rf_signals.csv"
+# Raw IQ of undecoded bursts (.cu8 + .sigmf-meta), for later analysis.
+RF_CAPTURES_DIR = DATA_DIR / "rf_captures"
 
 # Node types (beyond repeaters, handled separately) that only get
 # logged/uploaded when they've advertised real coordinates (contacts with

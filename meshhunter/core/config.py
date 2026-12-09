@@ -37,6 +37,9 @@ SNIFFER_DEFAULTS = {
     "rf_mode": "waterfall",
     "rf_sensor_extras": [],
     "rf_scan_band": True,
+    # Save the raw IQ of bursts nothing decoded (data dir rf_captures/),
+    # using at most this many MB; 0 turns it off.
+    "rf_capture_max_mb": 500,
     "rf_sensor_dwell_s": 20,
     "rtl_433_path": "",
 }

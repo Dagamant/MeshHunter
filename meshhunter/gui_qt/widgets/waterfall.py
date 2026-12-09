@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from ...core.band_plan import BANDS
 from ...core.rf_sensors import (
     EXTRA_HOPS,
+    CaptureStore,
     Rtl433Worker,
     SensorLog,
     SignalLog,
@@ -245,7 +246,7 @@ class WaterfallPanel(QWidget):
              ("Gain 49 dB", 49.6))
 
     def __init__(self, parent=None, graph_width=None, gain_db=None, *, sensors=False, rf_mode="waterfall",
-                 rf_extras=(), rf_scan=True, rf_dwell_s=20, rtl_433_exe=""):
+                 rf_extras=(), rf_scan=True, rf_dwell_s=20, rtl_433_exe="", rf_capture_mb=500):
         super().__init__(parent)
         # sensors=True (desktop): the Waterfall | Sensors switch, and the RF
         # band runs from an RTL-SDR alone, without a sniffer.
@@ -253,6 +254,7 @@ class WaterfallPanel(QWidget):
         self.rf_mode = rf_mode if sensors else "waterfall"
         self._rf_extras = list(rf_extras)
         self._rf_scan = bool(rf_scan)
+        self._rf_capture_mb = max(0, int(rf_capture_mb or 0))
         self._rf_dwell_s = rf_dwell_s
         self._rtl_433_exe = rtl_433_exe
         self.gps_state = None  # set by the main window; tags sensor decodes
@@ -308,6 +310,11 @@ class WaterfallPanel(QWidget):
         self._scan_action.setToolTip("Short hops across the rest of the band, so LoRa, Meshtastic and other "
                                      "signals rtl_433 can't decode still show up with their frequency")
         self._scan_action.toggled.connect(self._on_scan_toggled)
+        captures = bands_menu.addAction("Open raw captures of undecoded signals…")
+        captures.setEnabled(self._rf_capture_mb > 0)
+        captures.setToolTip("Each undecoded signal's first few bursts are saved as .cu8 + SigMF, "
+                            f"up to {self._rf_capture_mb} MB (rf_capture_max_mb)")
+        captures.triggered.connect(self._open_captures)
         bands_menu.addSeparator()
         self._extra_actions = {}
         for key, (_, _, what) in EXTRA_HOPS.items():
@@ -671,6 +678,15 @@ class WaterfallPanel(QWidget):
         self.rf_extras_changed.emit(list(self._rf_extras))
         self._show_source()
 
+    def _open_captures(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        from ...core.paths import RF_CAPTURES_DIR
+
+        RF_CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(RF_CAPTURES_DIR)))
+
     def _on_scan_toggled(self, checked):
         self._rf_scan = bool(checked)
         if self._rf_worker is not None:
@@ -703,6 +719,7 @@ class WaterfallPanel(QWidget):
             on_error=lambda msg: self._rf_error.emit((gen, msg)),
             extras=self._rf_extras, scan=self._rf_scan, dwell_s=self._rf_dwell_s, gain_db=self.gain_combo.currentData(),
             gps_state=self.gps_state, exe=exe,
+            captures=CaptureStore(max_bytes=self._rf_capture_mb * 2**20) if self._rf_capture_mb else None,
         )
         self._rf_worker = worker
         self._rf_status = ""

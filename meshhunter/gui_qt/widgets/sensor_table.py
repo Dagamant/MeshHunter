@@ -151,6 +151,9 @@ class SensorModel(QAbstractTableModel):
         else:
             lines = [f"Something rtl_433 didn't decode at {row.get('freq_mhz')} MHz, and it doesn't match "
                      f"any known 900 MHz signature."]
+        if row.get("capture"):
+            lines.append(f"raw samples saved ({row.get('captures', 1)}), latest: {row['capture']}\n"
+                         f"replay with: rtl_433 -A -r \"{row['capture']}\"")
         return "\n".join(lines) + f"\nfirst heard {row.get('first_seen')} UTC{where}\n\nlast burst:\n{raw}"
 
     @staticmethod

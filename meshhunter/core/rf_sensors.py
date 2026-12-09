@@ -47,6 +47,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 
 try:  # GUI-only dependency; only BurstDetector needs it
@@ -54,7 +55,7 @@ try:  # GUI-only dependency; only BurstDetector needs it
 except ImportError:  # pragma: no cover - terminal-only installs
     np = None
 
-from .paths import RF_SENSORS_CSV_PATH, RF_SENSORS_RAW_PATH, RF_SIGNALS_CSV_PATH
+from .paths import RF_CAPTURES_DIR, RF_SENSORS_CSV_PATH, RF_SENSORS_RAW_PATH, RF_SIGNALS_CSV_PATH
 
 # (centre Hz, sample rate, what's there)
 HOPS_33CM = [
@@ -196,11 +197,80 @@ def rtl_433_path(config=None):
     return next((p for p in ("/opt/homebrew/bin/rtl_433", "/usr/local/bin/rtl_433") if os.access(p, os.X_OK)), "")
 
 
-def rtl_433_command(exe, freq_hz, sample_rate):
+# rtl_433 decoders that are off by default but worth running here, by name
+# (decoder numbers differ between rtl_433 versions). Most off-by-default
+# decoders are off because they false-trigger or duplicate another one
+# (Neptune R900 BCD vs R900, Jeep vs Citroen TPMS); these are off only
+# because they need a high sample rate, which we always have, or are
+# vehicle remotes with real checksums. The 33 cm defaults already include
+# Itron ERT SCM / SCM+ / IDM / NetIDM, Neptune R900 and Badger ORION.
+EXTRA_DECODERS = {
+    "33cm": (r"^EnOcean",),  # EnOcean ERP1: US 902.875 MHz (and EU 868.3)
+    "315": (r"^Honda Car Key", r"^Ford Car Key", r"^Nissan TPMS"),
+    "345": (r"^2GIG-KEY2E",),
+    "433": (),
+}
+
+_DECODER_LINE = re.compile(r"^\s*\[(\d+)\](\*?)\s*(.+?)\s*$")
+_capabilities = {}
+
+
+def rtl_433_capabilities(exe):
+    """What this rtl_433 build offers: {"decoders": {num: (name, off_by_default)},
+    "autolevel": bool}. Asked once per executable; empty if it can't run."""
+    if exe in _capabilities:
+        return _capabilities[exe]
+    caps = {"decoders": {}, "autolevel": False}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        out = subprocess.run([exe, "-R", "help"], capture_output=True, text=True, timeout=10,
+                             encoding="utf-8", errors="replace", creationflags=flags)
+        for line in (out.stdout + out.stderr).splitlines():
+            m = _DECODER_LINE.match(line)
+            if m:
+                caps["decoders"][int(m.group(1))] = (m.group(3), m.group(2) == "*")
+        out = subprocess.run([exe, "-h"], capture_output=True, text=True, timeout=10,
+                             encoding="utf-8", errors="replace", creationflags=flags)
+        caps["autolevel"] = "autolevel" in out.stdout + out.stderr
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _capabilities[exe] = caps
+    return caps
+
+
+def band_of(freq_hz):
+    mhz = freq_hz / 1e6
+    if 900 <= mhz <= 930:
+        return "33cm"
+    return next((k for k, (f, _, _) in EXTRA_HOPS.items() if abs(f / 1e6 - mhz) < 3), "")
+
+
+def extra_decoders(decoders, freq_hz):
+    """[(num, name)] of off-by-default decoders to switch on at this hop."""
+    patterns = [re.compile(p) for p in EXTRA_DECODERS.get(band_of(freq_hz), ())]
+    return [(num, name) for num, (name, off) in sorted(decoders.items())
+            if off and any(p.search(name) for p in patterns)]
+
+
+def rtl_433_command(exe, freq_hz, sample_rate, caps=None):
     """rtl_433 decoding raw cu8 samples from its stdin (we own the dongle,
-    see Rtl433Worker); it runs until stdin closes."""
-    return [exe, "-r", "cu8:-", "-f", str(int(freq_hz)), "-s", str(int(sample_rate)),
-            "-F", "json", "-M", "level", "-M", "time:iso:utc", "-M", "protocol"]
+    see Rtl433Worker); it runs until stdin closes. caps (from
+    rtl_433_capabilities) adds the useful off-by-default decoders for
+    this band, keeping the defaults, and automatic level detection, which
+    picks up weaker signals than the fixed default."""
+    cmd = [exe, "-r", "cu8:-", "-f", str(int(freq_hz)), "-s", str(int(sample_rate)),
+           "-F", "json", "-M", "level", "-M", "time:iso:utc", "-M", "protocol"]
+    caps = caps or {}
+    extra = extra_decoders(caps.get("decoders") or {}, freq_hz)
+    if extra:
+        # A negative -R first loads the default set; later -R n then add to
+        # it (a bare -R n alone would run only decoder n).
+        cmd += ["-R", f"-{extra[0][0]}"]
+        for num, _ in extra:
+            cmd += ["-R", str(num)]
+    if caps.get("autolevel"):
+        cmd += ["-Y", "autolevel"]
+    return cmd
 
 
 def _iso(t):
@@ -347,6 +417,92 @@ class BurstDetector:
         }
 
 
+def _guess_label(burst):
+    from .signal_id import identify, slot_stats
+
+    guesses = identify(slot_stats([burst]))
+    return f"undecoded; maybe {guesses[0].name}" if guesses else "undecoded"
+
+
+class CaptureStore:
+    """Raw IQ of undecoded bursts, for later analysis: each capture is a
+    .cu8 file (8-bit unsigned I/Q, what the dongle gives) plus a SigMF
+    .sigmf-meta describing it. The file name carries the centre frequency
+    and sample rate the way rtl_433 reads them, so `rtl_433 -r <file>`
+    replays it (try -A to analyse the pulses); inspectrum, URH and SigMF
+    tools open it too.
+
+    Disk use is capped: past max_bytes the oldest captures go. And so a
+    busy channel doesn't crowd out the rest, each 25 kHz slot keeps at most
+    per_slot captures per session."""
+
+    def __init__(self, directory=RF_CAPTURES_DIR, max_bytes=500 * 2**20, per_slot=3):
+        self.directory = directory
+        self.max_bytes = max_bytes
+        self.per_slot = per_slot
+        self._per_slot = {}
+        self._lock = threading.Lock()
+
+    def wants(self, burst):
+        return self.max_bytes > 0 and self._per_slot.get(signal_key(burst), 0) < self.per_slot
+
+    def save(self, burst, data, center_hz, sample_rate, capture_start_ts):
+        """Writes one capture; returns the .cu8 path, or None."""
+        if not data or not self.wants(burst):
+            return None
+        with self._lock:
+            key = signal_key(burst)
+            self._per_slot[key] = self._per_slot.get(key, 0) + 1
+            stamp = datetime.fromtimestamp(burst["start_ts"], timezone.utc).strftime("%Y%m%dT%H%M%S")
+            stamp += f"{burst['start_ts'] % 1:.3f}"[1:].replace(".", "_")
+            base = f"{stamp}Z_sig{burst['freq_mhz']:.3f}_{center_hz / 1e6:.3f}M_{sample_rate / 1e3:.0f}k"
+            path = self.directory / f"{base}.cu8"
+            half = burst["bandwidth_khz"] * 500
+            meta = {
+                "global": {
+                    "core:datatype": "cu8", "core:sample_rate": sample_rate, "core:version": "1.0.0",
+                    "core:dataset": path.name, "core:recorder": "MeshHunter",
+                    "core:description": "Undecoded burst captured by MeshHunter's RTL-SDR Sensors mode",
+                },
+                "captures": [{"core:sample_start": 0, "core:frequency": center_hz,
+                              "core:datetime": datetime.fromtimestamp(capture_start_ts, timezone.utc)
+                              .strftime("%Y-%m-%dT%H:%M:%S.%fZ")}],
+                "annotations": [{
+                    "core:sample_start": max(0, round((burst["start_ts"] - capture_start_ts) * sample_rate)),
+                    "core:sample_count": round(max(burst["end_ts"] - burst["start_ts"], 0) * sample_rate),
+                    "core:freq_lower_edge": burst["freq_mhz"] * 1e6 - half,
+                    "core:freq_upper_edge": burst["freq_mhz"] * 1e6 + half,
+                    "core:label": _guess_label(burst),
+                    "meshhunter:power_db": burst.get("power_db"), "meshhunter:snr_db": burst.get("snr_db"),
+                    "meshhunter:duration_ms": burst.get("duration_ms"),
+                    "meshhunter:flatness_db": burst.get("flatness_db"),
+                }],
+            }
+            if burst.get("lat") is not None:
+                meta["captures"][0]["core:geolocation"] = {"type": "Point",
+                                                           "coordinates": [burst["lon"], burst["lat"]]}
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.with_suffix(".sigmf-meta").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+            except OSError:
+                return None
+            self._prune()
+            return path
+
+    def _prune(self):
+        try:
+            files = sorted(self.directory.glob("*.cu8"), key=lambda p: p.stat().st_mtime)
+            total = sum(p.stat().st_size for p in files)
+            while files and total > self.max_bytes:
+                old = files.pop(0)
+                total -= old.stat().st_size
+                old.unlink(missing_ok=True)
+                old.with_suffix(".sigmf-meta").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 class Rtl433Worker(threading.Thread):
     """Hops the RTL-SDR across hop_plan(extras, scan), dwell_s per decode
     hop and SCAN_DWELL_S per scan hop. It reads the dongle itself: every
@@ -359,15 +515,21 @@ class Rtl433Worker(threading.Thread):
     burst (see BurstDetector, plus the GPS fix), on_hop(freq_hz,
     sample_rate, dwell_s, description) as each hop starts, on_error(text)
     for problems (it keeps retrying; without rtl_433 it reports
-    INSTALL_HINT once and carries on detecting)."""
+    INSTALL_HINT once and carries on detecting).
+
+    With a CaptureStore, an undecoded burst's raw samples are saved too
+    (the chunks it spans, up to CAPTURE_MAX_S) and its path is in the
+    burst's "capture"."""
 
     CHUNK_SAMPLES = 131_072  # ~55 ms at 2.4 MS/s per read
     SETTLE_SAMPLES = 32_768  # dropped after each retune while the PLL settles
     HOLD_S = 1.5  # a burst waits this long for rtl_433 to claim it before it's "undecoded"
     CLAIM_MHZ = 0.15  # a decode claims bursts this close to its reported frequency
+    CAPTURE_MAX_S = 2.0  # longest raw capture of one burst (the dongle gives ~4.8 MB/s)
 
     def __init__(self, on_event, on_hop, on_error, *, on_signal=None, extras=(), scan=True,
-                 dwell_s=DEFAULT_DWELL_S, gain_db=None, gps_state=None, exe=None, sdr_factory=None):
+                 dwell_s=DEFAULT_DWELL_S, gain_db=None, gps_state=None, exe=None, sdr_factory=None,
+                 captures=None):
         super().__init__(daemon=True, name="rtl_433")
         self.on_event, self.on_hop, self.on_error = on_event, on_hop, on_error
         self.on_signal = on_signal or (lambda s: None)
@@ -378,6 +540,7 @@ class Rtl433Worker(threading.Thread):
         self.gps_state = gps_state
         self.exe = exe if exe is not None else rtl_433_path()
         self._sdr_factory = sdr_factory
+        self.captures = captures  # CaptureStore, or None not to keep raw samples
         self._stop = threading.Event()
         self._proc = None
         self._lock = threading.Lock()
@@ -450,7 +613,8 @@ class Rtl433Worker(threading.Thread):
         try:
             # UTF-8 explicitly: Windows would otherwise decode with the ANSI
             # code page. No console window for it there either.
-            proc = subprocess.Popen(rtl_433_command(self.exe, freq, rate), stdin=subprocess.PIPE,
+            cmd = rtl_433_command(self.exe, freq, rate, rtl_433_capabilities(self.exe))
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     encoding="utf-8", errors="replace", bufsize=1,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -510,21 +674,42 @@ class Rtl433Worker(threading.Thread):
             reader = threading.Thread(target=self._read_decodes, args=(proc, freq, rate), daemon=True)
             reader.start()
         end = time.monotonic() + dwell
+        ring = deque()  # (start ts, end ts, bytes): recent chunks, for raw captures
+        keep_s = self.CAPTURE_MAX_S + 0.5
+
+        def grab(bursts):
+            """Attach the raw chunks each burst spans (only while captures
+            are wanted for it; dropped again if a decode claims it)."""
+            for b in bursts:
+                if self.captures is None or not self.captures.wants(b):
+                    continue
+                lo = max(b["start_ts"], b["end_ts"] - self.CAPTURE_MAX_S) - 1e-3
+                parts = [(t0, d) for t0, t1, d in ring if t1 > lo and t0 < b["end_ts"] + 1e-3]
+                if parts:
+                    b["_raw"] = (parts[0][0], b"".join(d for _, d in parts), freq, rate)
+            return bursts
+
         try:
             while not self._stop.is_set() and time.monotonic() < end:
                 data = sdr.read_bytes(self.CHUNK_SAMPLES)
+                now = time.time()
                 if proc is not None:
                     try:
                         proc.stdin.buffer.write(data)
                     except (OSError, ValueError):
                         proc = None  # rtl_433 died; keep detecting
-                bursts = [b for b in detector.feed(cu8_to_iq(data), time.time()) if keep(b)]
+                if self.captures is not None:
+                    ring.append((now - len(data) / 2 / rate, now, data))
+                    while ring and ring[0][1] < now - keep_s:
+                        ring.popleft()
+                bursts = grab([b for b in detector.feed(cu8_to_iq(data), now) if keep(b)])
                 with self._lock:
                     self._pending += bursts
                 self._flush(time.time() - self.HOLD_S)
         finally:
+            finished = grab([b for b in detector.finish() if keep(b)])
             with self._lock:
-                self._pending += [b for b in detector.finish() if keep(b)]
+                self._pending += finished
                 running = self._proc
             if running is not None:
                 try:
@@ -557,10 +742,16 @@ class Rtl433Worker(threading.Thread):
             claimed = any(burst["start_ts"] - 1.0 <= t <= burst["end_ts"] + self.HOLD_S
                           and (mhz is None or abs(mhz - burst["freq_mhz"]) <= self.CLAIM_MHZ)
                           for t, mhz in decodes)
+            raw = burst.pop("_raw", None)
             if claimed:
                 continue
             if fix:
                 burst["lat"], burst["lon"] = fix
+            if raw is not None and self.captures is not None:
+                start, data, center, rate = raw
+                path = self.captures.save(burst, data, center, rate, start)
+                if path is not None:
+                    burst["capture"] = str(path)
             self.on_signal(burst)
 
 
@@ -654,7 +845,7 @@ class SensorLog:
 
 
 SIGNAL_FIELDS = ["time", "freq_mhz", "bandwidth_khz", "power_db", "snr_db", "duration_ms", "flatness_db",
-                 "hop_mhz", "likely", "lat", "lon"]
+                 "hop_mhz", "likely", "lat", "lon", "capture"]
 
 
 def signal_key(burst, grid_mhz=0.025):
@@ -743,6 +934,9 @@ class SignalLog:
         else:
             parts.append("not decoded")
         row["readings"] = " · ".join(parts)
+        if burst.get("capture"):
+            row["capture"] = burst["capture"]
+            row["captures"] = row.get("captures", 0) + 1
         row["last_json"] = json.dumps({k: v for k, v in burst.items() if not k.endswith("_ts") and k != "clipped"},
                                       separators=(",", ":"))
         self._append({**burst, "likely": top.name if top is not None else ""})
@@ -752,17 +946,19 @@ class SignalLog:
         try:
             self.csv_path.parent.mkdir(parents=True, exist_ok=True)
             if self._fields is None:
-                # Keep an older file's columns rather than mixing two layouts.
+                self._fields = SIGNAL_FIELDS
+                # An older file with other columns is set aside, not mixed in.
                 try:
                     with self.csv_path.open(newline="", encoding="utf-8", errors="replace") as f:
-                        self._fields = next(csv.reader(f), None) or None
+                        header = next(csv.reader(f), None)
+                    if header != SIGNAL_FIELDS:
+                        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+                        self.csv_path.replace(self.csv_path.with_name(f"{self.csv_path.stem}-{stamp}.csv"))
                 except OSError:
-                    self._fields = None
-            new_file = self._fields is None
-            fields = self._fields or SIGNAL_FIELDS
-            self._fields = fields
+                    pass
+            new_file = not self.csv_path.exists()
             with self.csv_path.open("a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+                writer = csv.DictWriter(f, fieldnames=SIGNAL_FIELDS, extrasaction="ignore")
                 if new_file:
                     writer.writeheader()
                 writer.writerow({**burst, "hop_mhz": f"{burst.get('hop_hz', 0) / 1e6:.3f}"})

@@ -235,7 +235,7 @@ class MainWindow(QMainWindow):
         self.waterfall_panel = WaterfallPanel(
             graph_width=ui.get("ui_rf_graph_width"), gain_db=ui.get("sdr_gain"),
             sensors=True, rf_mode=ui.get("rf_mode", "waterfall"), rf_extras=ui.get("rf_sensor_extras", []),
-            rf_scan=ui.get("rf_scan_band", True),
+            rf_scan=ui.get("rf_scan_band", True), rf_capture_mb=ui.get("rf_capture_max_mb", 500),
             rf_dwell_s=ui.get("rf_sensor_dwell_s", 20), rtl_433_exe=ui.get("rtl_433_path", ""),
         )
         self.waterfall_panel.radio_pills_when_multi = False
